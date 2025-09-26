@@ -24,7 +24,6 @@ use std::fs::read_to_string;
 use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
-use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -46,7 +45,6 @@ use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
-use diff::Result as DiffResult;
 use grep::regex::RegexMatcher;
 use grep::regex::RegexMatcherBuilder;
 use grep::searcher::BinaryDetection;
@@ -59,7 +57,7 @@ use ignore::WalkState;
 use ignore::overrides::OverrideBuilder;
 use regex::Regex;
 use regex::RegexBuilder;
-use similar::{ChangeTag, TextDiff};
+use similar::{Change, ChangeTag, TextDiff};
 use tempfile::NamedTempFile;
 
 mod terminal;
@@ -889,25 +887,27 @@ impl Fastmod {
         }
     }
 
-    fn diffs_to_print<'a>(&self, orig: &'a str, edit: &'a str) -> Vec<DiffResult<&'a str>> {
-        let mut diffs = diff::lines(orig, edit);
-        fn is_same(x: &DiffResult<&str>) -> bool {
-            match x {
-                DiffResult::Both(..) => true,
-                _ => false,
-            }
+    fn diffs_to_print<'a>(&self, orig: &'a str, edit: &'a str) -> Vec<Change<&'a str>> {
+        let diff = TextDiff::from_lines(orig, edit);
+        let all_changes: Vec<_> = diff.iter_all_changes().collect();
+
+        // Calculate the number of unchanged lines at the beginning (prefix)
+        // and end (suffix) of the diff.
+        fn is_same(c: &Change<&str>) -> bool {
+            c.tag() == ChangeTag::Equal
         }
-        let num_prefix_lines = diffs.iter().take_while(|diff| is_same(diff)).count();
-        let num_suffix_lines = diffs.iter().rev().take_while(|diff| is_same(diff)).count();
+        let num_prefix_lines = all_changes.iter().take_while(|c| is_same(c)).count();
+        let num_suffix_lines = all_changes.iter().rev().take_while(|c| is_same(c)).count();
 
         // If the prefix is the length of the diff then the file matched <regex>
         // but applying <subst> didn't result in any changes, there are no diffs
         // to print so we return an empty Vec.
-        if diffs.len() == num_prefix_lines {
+        if all_changes.len() == num_prefix_lines {
             return vec![];
         }
 
-        let size_of_diff = diffs.len() - num_prefix_lines - num_suffix_lines;
+        // The core diff section is between the prefix and suffix.
+        let size_of_diff = all_changes.len() - num_prefix_lines - num_suffix_lines;
         let (size_of_up_context, size_of_down_context) = match self.context {
             Some(n) => (n, n),
             None => {
@@ -920,40 +920,49 @@ impl Fastmod {
             }
         };
 
+
+        // Calculate the start and end indices to create a slice of the changes
+        // that includes the core diff and the desired context.
         let start_offset = num_prefix_lines.saturating_sub(size_of_up_context);
         let end_offset = min(
-            diffs.len(),
+            all_changes.len(),
             num_prefix_lines
                 .saturating_add(size_of_diff)
                 .saturating_add(size_of_down_context),
         );
 
-        diffs.truncate(end_offset);
-        diffs.splice(..start_offset, iter::empty());
+        // If offsets are invalid (can happen if there's no diff), return empty.
+        if start_offset >= end_offset {
+            return vec![];
+        }
 
+        // Create the final vector from the calculated slice.
+        let final_changes = all_changes[start_offset..end_offset].to_vec();
+
+        // Re-add the original assertion to ensure the output length is within bounds.
         assert!(
-            diffs.len()
+            final_changes.len()
                 <= size_of_diff
                     .saturating_add(size_of_up_context)
                     .saturating_add(size_of_down_context),
             "changeset too long: {} > {} + {} + {}",
-            diffs.len(),
+            final_changes.len(),
             size_of_diff,
             size_of_up_context,
             size_of_down_context
         );
 
-        diffs
+        final_changes
     }
 
-    fn print_diff<'a>(&mut self, diffs: &[DiffResult<&'a str>]) {
+    fn print_diff<'a>(&self, diffs: &[Change<&'a str>]) {
         for window in diffs.windows(2) {
-            match window {
-                [DiffResult::Left(l), DiffResult::Right(r)] => {
-                    let _ = Self::print_bolded_diff(l, r);
-                },
-                [DiffResult::Both(l, _), _] => println!("  {}", l),
-                _ => (),
+            if let [cl, cr] = window {
+                if cl.tag() == ChangeTag::Delete && cr.tag() == ChangeTag::Insert {
+                    self.print_bolded_diff(cl.value(), cr.value());
+                } else if cl.tag() == ChangeTag::Equal {
+                    print!("  {}", cl.value())
+                }
             }
         }
     }
@@ -992,7 +1001,7 @@ impl Fastmod {
         Ok(())
     }
 
-    pub fn print_bolded_diff(before: &str, after: &str) -> Result<()> {
+    fn print_bolded_diff(&self, before: &str, after: &str) {
         let diff = TextDiff::from_chars(before, after);
 
         fg(Color::Red);
@@ -1011,7 +1020,6 @@ impl Fastmod {
             }
         }
         reset();
-        println!();
 
         fg(Color::Green);
         print!("+ ");
@@ -1029,11 +1037,7 @@ impl Fastmod {
             }
         }
         reset();
-        println!();
-
-        Ok(())
     }
-
 
     fn run_interactive(
         &mut self,
@@ -1376,6 +1380,10 @@ mod tests {
 
     use super::*;
 
+    fn diffs_as_tuples(diffs: Vec<Change<&str>>) -> Vec<(ChangeTag, &str)> {
+        diffs.iter().map(|c| (c.tag(), c.value())).collect()
+    }
+
     #[test]
     fn test_key_abstains() {
         let no_mod = KeyModifiers::empty();
@@ -1548,33 +1556,33 @@ mod tests {
         fm.context = Some(1);
         let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
         assert_eq!(
-            diffs,
+            diffs_as_tuples(diffs),
             vec![
-                DiffResult::Both("b", "b"),
-                DiffResult::Left("foo"),
-                DiffResult::Right("bar"),
-                DiffResult::Both("c", "c"),
+                (ChangeTag::Equal, "b\n"),
+                (ChangeTag::Delete, "foo\n"),
+                (ChangeTag::Insert, "bar\n"),
+                (ChangeTag::Equal, "c\n"),
             ],
             "explicit context shows exactly one line above and below"
         );
         fm.context = Some(0);
         let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
         assert_eq!(
-            diffs,
-            vec![DiffResult::Left("foo"), DiffResult::Right("bar")],
+            diffs_as_tuples(diffs),
+            vec![(ChangeTag::Delete, "foo\n"), (ChangeTag::Insert, "bar\n")],
             "zero context shows only changed lines"
         );
         fm.context = Some(usize::MAX);
         let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
         assert_eq!(
-            diffs,
+            diffs_as_tuples(diffs),
             vec![
-                DiffResult::Both("a", "a"),
-                DiffResult::Both("b", "b"),
-                DiffResult::Left("foo"),
-                DiffResult::Right("bar"),
-                DiffResult::Both("c", "c"),
-                DiffResult::Both("d", "d"),
+                (ChangeTag::Equal, "a\n"),
+                (ChangeTag::Equal, "b\n"),
+                (ChangeTag::Delete, "foo\n"),
+                (ChangeTag::Insert, "bar\n"),
+                (ChangeTag::Equal, "c\n"),
+                (ChangeTag::Equal, "d"),
             ],
             "huge context shows the whole diff without overflowing"
         );
@@ -1584,14 +1592,15 @@ mod tests {
     fn test_diff_with_unchanged_line_in_middle() {
         let fm = Fastmod::new(false, false, false, false, None);
         let diffs = fm.diffs_to_print("foo\nbar\nbaz", "bat\nbar\nqux");
+
         assert_eq!(
-            diffs,
+            diffs_as_tuples(diffs),
             vec![
-                DiffResult::Left("foo"),
-                DiffResult::Right("bat"),
-                DiffResult::Both("bar", "bar"),
-                DiffResult::Left("baz"),
-                DiffResult::Right("qux"),
+                (ChangeTag::Delete, "foo\n"),
+                (ChangeTag::Insert, "bat\n"),
+                (ChangeTag::Equal, "bar\n"),
+                (ChangeTag::Delete, "baz"),
+                (ChangeTag::Insert, "qux"),
             ]
         )
     }

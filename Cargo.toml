@@ -16,7 +16,6 @@ anyhow = "1.0.105"
 argfile = "1.0.0"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29"
-diff = "0.1.11"
 grep = "0.4"
 ignore = "0.4.34"
 num_cpus = "1.8.0"
