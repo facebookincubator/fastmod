@@ -890,12 +890,12 @@ impl Fastmod {
     fn diffs_to_print<'a>(&self, orig: &'a str, edit: &'a str) -> Vec<Change<&'a str>> {
         let diff = TextDiff::from_lines(orig, edit);
         let all_changes: Vec<_> = diff.iter_all_changes().collect();
-
-        // Calculate the number of unchanged lines at the beginning (prefix)
-        // and end (suffix) of the diff.
         fn is_same(c: &Change<&str>) -> bool {
             c.tag() == ChangeTag::Equal
         }
+
+        // Calculate the number of unchanged lines at the beginning (prefix)
+        // and end (suffix) of the diff.
         let num_prefix_lines = all_changes.iter().take_while(|c| is_same(c)).count();
         let num_suffix_lines = all_changes.iter().rev().take_while(|c| is_same(c)).count();
 
@@ -1004,10 +1004,10 @@ impl Fastmod {
     fn print_bolded_diff(&self, before: &str, after: &str) {
         let diff = TextDiff::from_chars(before, after);
 
-        let print_change = |prefix: &str, color: Color,tag: ChangeTag| {
+        let print_change = |prefix: &str, color: Color, tag: ChangeTag| {
             fg(color.clone());
             print!("{prefix}");
-            
+
             for op in diff.ops() {
                 for change in diff.iter_changes(op) {
                     match change.tag() {
