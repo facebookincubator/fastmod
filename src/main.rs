@@ -64,7 +64,7 @@ mod terminal;
 
 use rprompt::prompt_reply_from_bufread;
 
-use crate::terminal::{fg, reset, print_colored_bold, Color};
+use crate::terminal::{Color, fg, print_colored_bold, reset};
 
 type Result<T> = ::std::result::Result<T, Error>;
 
@@ -920,7 +920,6 @@ impl Fastmod {
             }
         };
 
-
         // Calculate the start and end indices to create a slice of the changes
         // that includes the core diff and the desired context.
         let start_offset = num_prefix_lines.saturating_sub(size_of_up_context);
@@ -1017,7 +1016,7 @@ impl Fastmod {
                         t if t == tag => {
                             print_colored_bold(change.value(), color);
                         }
-                        _ => ()
+                        _ => (),
                     }
                 }
             }
