@@ -21,7 +21,7 @@ ignore = "0.4.34"
 num_cpus = "1.8.0"
 regex = "1.13.2"
 rprompt = "2.2.0"
-similar = "2.7.0"
+similar = { version = "2.7.0", features = ["inline", "unicode"] }
 tempfile = "3.8.0"
 
 [dev-dependencies]
