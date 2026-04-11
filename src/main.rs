@@ -611,6 +611,42 @@ fn context_lines(terminal_height: Option<usize>) -> usize {
     terminal_height.unwrap_or(25).saturating_sub(20)
 }
 
+/// A single rendered line from a diff, with inline emphasis information.
+/// Each segment is (emphasized, text). Emphasized segments are the
+/// intra-line changed characters; unemphasized segments are context.
+#[derive(Debug, PartialEq)]
+struct DiffLine {
+    tag: ChangeTag,
+    segments: Vec<(bool, String)>,
+    missing_newline: bool,
+}
+
+/// Returns the diff lines to display for a change from `orig` to `edit`,
+/// showing up to `context` unchanged lines around each change.
+fn diff_lines(orig: &str, edit: &str, context: usize) -> Vec<DiffLine> {
+    let diff = TextDiff::from_lines(orig, edit);
+    let mut options = InlineChangeOptions::new();
+    options.mode(InlineChangeMode::Chars).semantic_cleanup(true);
+
+    let mut result = Vec::new();
+    // grouped_ops computes `context * 2`, so clamp to keep a huge -C from overflowing.
+    for ops in diff.grouped_ops(context.min(usize::MAX / 2)) {
+        for op in ops {
+            for change in diff.iter_inline_changes_with_options(&op, options) {
+                result.push(DiffLine {
+                    tag: change.tag(),
+                    segments: change
+                        .iter_strings_lossy()
+                        .map(|(emp, s)| (emp, s.into_owned()))
+                        .collect(),
+                    missing_newline: change.missing_newline(),
+                });
+            }
+        }
+    }
+    result
+}
+
 impl Fastmod {
     fn new(
         accept_all: bool,
@@ -888,42 +924,32 @@ impl Fastmod {
     }
 
     fn print_diff(&self, orig: &str, edit: &str) {
-        let diff = TextDiff::from_lines(orig, edit);
-
         let context = self
             .context
             .unwrap_or_else(|| context_lines(terminal::size().map(|(_w, h)| h)) / 2);
 
-        let mut options = InlineChangeOptions::new();
-        options.mode(InlineChangeMode::Chars).semantic_cleanup(true);
-
-        // grouped_ops computes `context * 2`, so clamp to keep a huge -C from overflowing.
-        for ops in diff.grouped_ops(context.min(usize::MAX / 2)) {
-            for op in ops {
-                for change in diff.iter_inline_changes_with_options(&op, options) {
-                    let color = match change.tag() {
-                        ChangeTag::Delete => Some(Color::Red),
-                        ChangeTag::Insert => Some(Color::Green),
-                        _ => None,
-                    };
+        for line in diff_lines(orig, edit, context) {
+            let color = match line.tag {
+                ChangeTag::Delete => Some(Color::Red),
+                ChangeTag::Insert => Some(Color::Green),
+                _ => None,
+            };
+            if let Some(color) = color {
+                fg(color);
+            }
+            print!("{} ", line.tag);
+            for (emphasized, value) in &line.segments {
+                if *emphasized {
                     if let Some(color) = color {
-                        fg(color);
+                        print_colored_bold(value, color);
                     }
-                    print!("{} ", change.tag());
-                    for (emphasized, value) in change.iter_strings_lossy() {
-                        if emphasized {
-                            if let Some(color) = color {
-                                print_colored_bold(&value, color);
-                            }
-                        } else {
-                            print!("{}", value);
-                        }
-                    }
-                    reset();
-                    if change.missing_newline() {
-                        println!();
-                    }
+                } else {
+                    print!("{}", value);
                 }
+            }
+            reset();
+            if line.missing_newline {
+                println!();
             }
         }
     }
@@ -1518,5 +1544,113 @@ mod tests {
             .unwrap();
         let contents = read_to_string(file_path).unwrap();
         assert_eq!(contents, "bar\n".repeat(200));
+    }
+
+    fn segments(line: &DiffLine) -> Vec<(bool, &str)> {
+        line.segments
+            .iter()
+            .map(|(e, s)| (*e, s.as_str()))
+            .collect()
+    }
+
+    // A single-character change should emphasize only the changed character
+    #[test]
+    fn test_char_level_emphasis_single_change() {
+        let lines = diff_lines("abcde\n", "abXde\n", 10);
+        let deleted = lines.iter().find(|l| l.tag == ChangeTag::Delete).unwrap();
+        let inserted = lines.iter().find(|l| l.tag == ChangeTag::Insert).unwrap();
+
+        assert_eq!(
+            segments(deleted),
+            vec![(false, "ab"), (true, "c"), (false, "de\n")]
+        );
+        assert_eq!(
+            segments(inserted),
+            vec![(false, "ab"), (true, "X"), (false, "de\n")]
+        );
+    }
+
+    // A word-level change should still produce correct char-level boundaries
+    #[test]
+    fn test_char_level_emphasis_partial_word() {
+        let lines = diff_lines("f(x) y\n", "f(z) y\n", 10);
+        let deleted = lines.iter().find(|l| l.tag == ChangeTag::Delete).unwrap();
+        let inserted = lines.iter().find(|l| l.tag == ChangeTag::Insert).unwrap();
+
+        assert_eq!(
+            segments(deleted),
+            vec![(false, "f("), (true, "x"), (false, ") y\n")]
+        );
+        assert_eq!(
+            segments(inserted),
+            vec![(false, "f("), (true, "z"), (false, ") y\n")]
+        );
+    }
+
+    #[test]
+    fn test_identical_input_no_changes() {
+        let lines = diff_lines("foo\nbar\n", "foo\nbar\n", 10);
+        assert!(!lines.iter().any(|l| l.tag != ChangeTag::Equal));
+    }
+
+    // Lines without a trailing newline SHOULD set missing_newline
+    #[test]
+    fn test_missing_newline_detected() {
+        let lines = diff_lines("foo", "bar", 10);
+        let changed: Vec<_> = lines.iter().filter(|l| l.tag != ChangeTag::Equal).collect();
+        assert!(!changed.is_empty());
+        assert!(changed.iter().all(|l| l.missing_newline));
+    }
+
+    // Lines with a trailing newline SHOULD NOT set missing_newline
+    #[test]
+    fn test_newline_terminated_not_missing() {
+        let lines = diff_lines("foo\n", "bar\n", 10);
+        let changed: Vec<_> = lines.iter().filter(|l| l.tag != ChangeTag::Equal).collect();
+        assert!(!changed.is_empty());
+        assert!(changed.iter().all(|l| !l.missing_newline));
+    }
+
+    fn tags_and_text(lines: &[DiffLine]) -> Vec<(ChangeTag, String)> {
+        lines
+            .iter()
+            .map(|l| (l.tag, l.segments.iter().map(|(_, s)| s.as_str()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn test_diff_explicit_context() {
+        let (orig, edit) = ("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
+        let line = |tag, s: &str| (tag, s.to_owned());
+        assert_eq!(
+            tags_and_text(&diff_lines(orig, edit, 1)),
+            vec![
+                line(ChangeTag::Equal, "b\n"),
+                line(ChangeTag::Delete, "foo\n"),
+                line(ChangeTag::Insert, "bar\n"),
+                line(ChangeTag::Equal, "c\n"),
+            ],
+            "explicit context shows exactly one line above and below"
+        );
+        assert_eq!(
+            tags_and_text(&diff_lines(orig, edit, 0)),
+            vec![
+                line(ChangeTag::Delete, "foo\n"),
+                line(ChangeTag::Insert, "bar\n"),
+            ],
+            "zero context shows only changed lines"
+        );
+        assert_eq!(
+            tags_and_text(&diff_lines(orig, edit, usize::MAX)),
+            vec![
+                line(ChangeTag::Equal, "a\n"),
+                line(ChangeTag::Equal, "b\n"),
+                line(ChangeTag::Delete, "foo\n"),
+                line(ChangeTag::Insert, "bar\n"),
+                line(ChangeTag::Equal, "c\n"),
+                line(ChangeTag::Equal, "d"),
+            ],
+            "huge context shows the whole diff without overflowing"
+        );
     }
 }
