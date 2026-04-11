@@ -487,7 +487,7 @@ fn walk_builder_with_file_set(dirs: Vec<&str>, file_set: Option<FileSet>) -> Res
     Ok(builder)
 }
 
-fn display_warning(error: &Error) -> DisplayWarning {
+fn display_warning(error: &Error) -> DisplayWarning<'_> {
     DisplayWarning { inner: error }
 }
 
