@@ -57,7 +57,7 @@ use ignore::WalkState;
 use ignore::overrides::OverrideBuilder;
 use regex::Regex;
 use regex::RegexBuilder;
-use similar::{ChangeTag, TextDiff};
+use similar::{ChangeTag, InlineChangeMode, InlineChangeOptions, TextDiff};
 use tempfile::NamedTempFile;
 
 mod terminal;
@@ -894,11 +894,13 @@ impl Fastmod {
             .context
             .unwrap_or_else(|| context_lines(terminal::size().map(|(_w, h)| h)) / 2);
 
+        let mut options = InlineChangeOptions::new();
+        options.mode(InlineChangeMode::Chars).semantic_cleanup(true);
+
         // grouped_ops computes `context * 2`, so clamp to keep a huge -C from overflowing.
         for ops in diff.grouped_ops(context.min(usize::MAX / 2)) {
             for op in ops {
-                let changes: Vec<_> = diff.iter_inline_changes(&op).collect();
-                for change in changes {
+                for change in diff.iter_inline_changes_with_options(&op, options) {
                     let color = match change.tag() {
                         ChangeTag::Delete => Some(Color::Red),
                         ChangeTag::Insert => Some(Color::Green),
