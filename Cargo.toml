@@ -12,20 +12,20 @@ categories = ["command-line-utilities", "development-tools"]
 license = "Apache-2.0"
 
 [dependencies]
-anyhow = "1.0"
+anyhow = "1.0.105"
 argfile = "1.0.0"
-clap = "4.6.0"
+clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29"
 diff = "0.1.11"
-grep = "0.3"
-ignore = "0.4.1"
+grep = "0.4"
+ignore = "0.4.34"
 num_cpus = "1.8.0"
-regex = "1.5.5"
+regex = "1.13.2"
 rprompt = "2.2.0"
 tempfile = "3.8.0"
 
 [dev-dependencies]
-assert_cmd = "2"
+assert_cmd = "2.2.2"
 
 [profile.release]
 codegen-units = 1
