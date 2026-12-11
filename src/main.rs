@@ -23,6 +23,7 @@ use std::fmt;
 use std::fs;
 use std::fs::read_to_string;
 use std::io;
+use std::io::IsTerminal;
 use std::io::Write;
 use std::iter;
 use std::path::Path;
@@ -39,6 +40,10 @@ use anyhow::Context;
 use anyhow::Error;
 use anyhow::ensure;
 use clap::Parser;
+use crossterm::event::Event;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
 use diff::Result as DiffResult;
 use grep::regex::RegexMatcher;
 use grep::regex::RegexMatcherBuilder;
@@ -245,7 +250,132 @@ fn looks_like_code(path: &Path) -> bool {
     !s.ends_with('~') && !s.ends_with("tags") && !s.ends_with("TAGS")
 }
 
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enable() -> Result<Self> {
+        crossterm::terminal::enable_raw_mode().context("Unable to read user input")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if let Err(e) = crossterm::terminal::disable_raw_mode() {
+            eprintln!("Warning: unable to restore terminal settings: {e:?}");
+        }
+    }
+}
+
+/// Map a keypress to a prompt answer. Ctrl-C / Ctrl-D deliberately bypass
+/// `letters`: with SIGINT disabled by raw mode this is the only way out,
+/// so it resolves on every prompt rather than only ones containing `q`.
+fn key_to_reply(code: KeyCode, modifiers: KeyModifiers, letters: &str) -> Option<char> {
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        // Raw mode disables SIGINT, so quit explicitly instead of trapping the user.
+        return match code {
+            KeyCode::Char('c') | KeyCode::Char('d') => Some('q'),
+            _ => None,
+        };
+    }
+    match code {
+        KeyCode::Char(c) if letters.contains(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// Whether a keypress abstains from answering: a bare Enter, or the Ctrl-J
+/// a trailing Enter becomes when it lands while the tty is cooked between
+/// prompts (ICRNL translates it to `\n`, which crossterm reports as Ctrl-J).
+fn key_abstains(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    code == KeyCode::Enter
+        || (code == KeyCode::Char('j') && modifiers.contains(KeyModifiers::CONTROL))
+}
+
+/// Echo a typed answer letter. Control keys stay silent.
+fn echo_key(code: KeyCode, modifiers: KeyModifiers) {
+    if let KeyCode::Char(c) = code
+        && !modifiers.contains(KeyModifiers::CONTROL)
+    {
+        println!("{c}");
+    }
+}
+
+/// What a key event means for the prompt loop. Pure and unit-testable;
+/// `prompt_single_key` only handles terminal I/O around it.
+enum KeyAction {
+    /// Resolve the prompt with this answer.
+    Answer(char),
+    /// Ignore the key silently and keep waiting.
+    Abstain,
+    /// Nag and reprint the prompt.
+    Reprompt,
+}
+
+fn key_action(
+    kind: KeyEventKind,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    letters: &str,
+) -> KeyAction {
+    // Releases and repeats are never answers: holding a key must not
+    // mass-apply across files' prompts. (In legacy terminal mode repeats
+    // arrive as fresh presses, which no reader can distinguish; intentional
+    // bulk applies use the yes-to-all answer.)
+    if kind != KeyEventKind::Press {
+        return KeyAction::Abstain;
+    }
+    if key_abstains(code, modifiers) {
+        return KeyAction::Abstain;
+    }
+    match key_to_reply(code, modifiers, letters) {
+        Some(reply) => KeyAction::Answer(reply),
+        None => KeyAction::Reprompt,
+    }
+}
+
+fn prompt_single_key(prompt_text: &str, letters: &str) -> Result<char> {
+    loop {
+        print!("{prompt_text}");
+        io::stdout().flush().context("Unable to write prompt")?;
+        let reply = loop {
+            // Hold raw mode only for the keypress itself: printing while raw
+            // is on staircases output, since `\n` no longer returns the carriage.
+            let key = {
+                let _raw = RawModeGuard::enable()?;
+                crossterm::event::read().context("Unable to read user input")?
+            };
+            match key {
+                Event::Key(key) => match key_action(key.kind, key.code, key.modifiers, letters) {
+                    KeyAction::Answer(reply) => {
+                        echo_key(key.code, key.modifiers);
+                        break Some(reply);
+                    }
+                    KeyAction::Abstain => continue,
+                    KeyAction::Reprompt => {
+                        echo_key(key.code, key.modifiers);
+                        println!("Come again?");
+                        break None;
+                    }
+                },
+                _ => continue,
+            }
+        };
+        if let Some(reply) = reply {
+            return Ok(reply);
+        }
+    }
+}
+
 fn prompt(prompt_text: &str, letters: &str, default: Option<char>) -> Result<char> {
+    if io::stdin().is_terminal() {
+        prompt_single_key(prompt_text, letters)
+    } else {
+        prompt_line(prompt_text, letters, default)
+    }
+}
+
+fn prompt_line(prompt_text: &str, letters: &str, default: Option<char>) -> Result<char> {
     loop {
         let input =
             prompt_reply_from_bufread(&mut io::stdin().lock(), &mut io::stdout(), prompt_text)
@@ -582,9 +712,12 @@ impl Fastmod {
             'y'
         } else {
             prompt(
-                "Accept change (y = yes [default], \
+                "Accept change (y = yes, \
                  n = no, e = edit, A = yes to all, E = yes+edit, q = quit)?\n",
                 "yneAEq",
+                // Piped-stdin default only: an empty line resolves to 'y'.
+                // The TTY path takes no default (Enter abstains), so this
+                // must never be read as giving the interactive prompt one.
                 Some('y'),
             )?
         };
@@ -1022,6 +1155,115 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn test_key_abstains() {
+        let no_mod = KeyModifiers::empty();
+        assert!(
+            key_abstains(KeyCode::Enter, no_mod),
+            "Enter abstains instead of resolving to the default"
+        );
+        assert!(
+            key_abstains(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            "a trailing Enter that lands while cooked arrives as Ctrl-J and abstains"
+        );
+        assert!(
+            !key_abstains(KeyCode::Char('j'), no_mod),
+            "a plain j is an ordinary key"
+        );
+        assert!(
+            !key_abstains(KeyCode::Char('n'), no_mod),
+            "answer letters still answer"
+        );
+    }
+
+    #[test]
+    fn test_key_action_ignores_releases_and_repeats() {
+        let no_mod = KeyModifiers::empty();
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            assert!(
+                matches!(
+                    key_action(kind, KeyCode::Char('y'), no_mod, "yneAEq"),
+                    KeyAction::Abstain
+                ),
+                "holding a key must not mass-apply across prompts ({kind:?})"
+            );
+        }
+        assert!(
+            matches!(
+                key_action(KeyEventKind::Press, KeyCode::Char('y'), no_mod, "yneAEq"),
+                KeyAction::Answer('y')
+            ),
+            "a real press still answers"
+        );
+        assert!(
+            matches!(
+                key_action(KeyEventKind::Press, KeyCode::Enter, no_mod, "yneAEq"),
+                KeyAction::Abstain
+            ),
+            "Enter abstains"
+        );
+        assert!(
+            matches!(
+                key_action(KeyEventKind::Press, KeyCode::Char('x'), no_mod, "yneAEq"),
+                KeyAction::Reprompt
+            ),
+            "other keys nag and reprint"
+        );
+    }
+
+    #[test]
+    fn test_ctrl_c_quits_regardless_of_letters() {
+        assert_eq!(
+            key_to_reply(KeyCode::Char('c'), KeyModifiers::CONTROL, "yn"),
+            Some('q'),
+            "with SIGINT disabled, Ctrl-C is the only way out of any prompt"
+        );
+    }
+
+    #[test]
+    fn test_key_to_reply() {
+        let no_mod = KeyModifiers::empty();
+        assert_eq!(
+            key_to_reply(KeyCode::Char('n'), no_mod, "yneAEq"),
+            Some('n'),
+            "a single n answers without Enter"
+        );
+        assert_eq!(
+            key_to_reply(KeyCode::Char('y'), no_mod, "yneAEq"),
+            Some('y')
+        );
+        assert_eq!(
+            key_to_reply(KeyCode::Char('A'), no_mod, "yneAEq"),
+            Some('A')
+        );
+        assert_eq!(
+            key_to_reply(KeyCode::Enter, no_mod, "yneAEq"),
+            None,
+            "Enter never resolves: it usually trails a letter+Enter habit"
+        );
+        assert_eq!(
+            key_to_reply(KeyCode::Char('x'), no_mod, "yneAEq"),
+            None,
+            "unknown letters ask again"
+        );
+        assert_eq!(
+            key_to_reply(KeyCode::Char('Y'), no_mod, "yneAEq"),
+            None,
+            "matching stays case-sensitive"
+        );
+        assert_eq!(key_to_reply(KeyCode::Esc, no_mod, "yneAEq"), None);
+        assert_eq!(
+            key_to_reply(KeyCode::Char('c'), KeyModifiers::CONTROL, "yneAEq"),
+            Some('q'),
+            "Ctrl-C quits since raw mode disables SIGINT"
+        );
+        assert_eq!(
+            key_to_reply(KeyCode::Char('c'), no_mod, "yneAEq"),
+            None,
+            "plain c is not an answer"
+        );
+    }
 
     #[test]
     fn test_index_to_row_col() {
