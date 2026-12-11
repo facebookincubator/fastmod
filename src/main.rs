@@ -552,6 +552,10 @@ fn backward_to_char_boundary(s: &str, mut index: usize) -> usize {
     index
 }
 
+fn context_lines(terminal_height: Option<usize>) -> usize {
+    terminal_height.unwrap_or(25).saturating_sub(20)
+}
+
 impl Fastmod {
     fn new(
         accept_all: bool,
@@ -754,10 +758,7 @@ impl Fastmod {
                 _ => false,
             }
         }
-        let lines_to_print = match terminal::size() {
-            Some((_w, h)) => h,
-            None => 25,
-        } - 20;
+        let lines_to_print = context_lines(terminal::size().map(|(_w, h)| h));
 
         let num_prefix_lines = diffs.iter().take_while(|diff| is_same(diff)).count();
         let num_suffix_lines = diffs.iter().rev().take_while(|diff| is_same(diff)).count();
@@ -1262,6 +1263,18 @@ mod tests {
             key_to_reply(KeyCode::Char('c'), no_mod, "yneAEq"),
             None,
             "plain c is not an answer"
+        );
+    }
+
+    #[test]
+    fn test_context_lines() {
+        assert_eq!(context_lines(None), 5, "default height 25 leaves 5 lines");
+        assert_eq!(context_lines(Some(40)), 20);
+        assert_eq!(context_lines(Some(20)), 0);
+        assert_eq!(
+            context_lines(Some(0)),
+            0,
+            "short terminals show no context instead of panicking"
         );
     }
 
