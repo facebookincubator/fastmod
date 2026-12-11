@@ -32,7 +32,9 @@ use std::process::Stdio;
 use std::process::exit;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::mpsc::channel;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::sync_channel;
 use std::thread;
 
 use anyhow::Context;
@@ -1012,14 +1014,28 @@ impl Fastmod {
             .git_exclude(!self.no_ignore)
             .threads(min(12, num_cpus::get()))
             .build_parallel();
-        let (tx, rx) = channel();
+        // Bounded channel: the walker blocks once 16 matches are queued
+        // (plus up to one in-flight send per walk thread and one with the
+        // consumer), so a slow human at a prompt does not buffer the corpus.
+        let (tx, rx) = sync_channel(16);
         let thread_matcher = matcher.clone();
+        // Set on `A`-kickover so the walker stops at file boundaries instead
+        // of walking the whole tree a second time while the fast pass runs.
+        // `drop(rx)` alone only fails the next `send`, and threads `send`
+        // only on a match — on a sparse tree they would otherwise keep
+        // reading every remaining file in parallel with the fast re-walk.
+        let quit = Arc::new(AtomicBool::new(false));
+        let thread_quit = quit.clone();
         thread::spawn(|| {
             walk.run(move || {
                 let mut searcher = make_searcher();
                 let tx = tx.clone();
                 let matcher = thread_matcher.clone();
+                let quit = thread_quit.clone();
                 Box::new(move |result| {
+                    if quit.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
                     let dirent = match result {
                         Ok(d) => d,
                         Err(e) => {
@@ -1067,6 +1083,13 @@ impl Fastmod {
                 // has already addressed.
                 terminal::clear();
                 notify_fast_mode();
+                // Stop the interactive walker now: signal it first so threads
+                // exit at their next file boundary (in-flight reads finish),
+                // then drop `rx` so every blocked or in-flight `send` fails
+                // and the walk quits instead of buffering further matches.
+                // The fast pass re-walks from scratch.
+                quit.store(true, Ordering::Relaxed);
+                drop(rx);
                 return Fastmod::run_fast_impl(
                     regex,
                     matcher,

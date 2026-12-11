@@ -702,3 +702,46 @@ fn test_edit_only_empty_match_advances_past() {
     assert_eq!(prompt_count(&assert), 1, "same spot not asked twice");
     assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "ab");
 }
+// --- Task 2: bounded walker channel guards (all piped stdin; the walk order
+// --- is nondeterministic, so these assert counts and final state, never order).
+
+#[test]
+fn test_kickover_to_fast_mode_changes_every_file() {
+    // `y` answers the first file's prompt, `A` flips to yes-to-all on the
+    // next: the run must kick over into fast mode, change every file, and
+    // exit cleanly. Passes with or without the bounded channel; it pins the
+    // kickover contract the channel change must preserve.
+    let names: Vec<String> = (0..40).map(|i| format!("kick{i}.txt")).collect();
+    let pairs: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "aaa\n")).collect();
+    let dir = create_test_files(pairs.iter());
+    fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\nA\n")
+        .assert()
+        .success();
+    for name in &names {
+        assert_eq!(
+            read_to_string(dir.path().join(name)).unwrap(),
+            "AAA\n",
+            "{name} changed by the kickover"
+        );
+    }
+}
+
+#[test]
+fn test_quit_after_two_answers_changes_two_files() {
+    // `q` exits the process mid-walk: exactly the two answered files change.
+    let names: Vec<String> = (0..5).map(|i| format!("quit{i}.txt")).collect();
+    let pairs: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "aaa\n")).collect();
+    let dir = create_test_files(pairs.iter());
+    fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\ny\nq\n")
+        .assert()
+        .success();
+    let changed = names
+        .iter()
+        .filter(|n| read_to_string(dir.path().join(n)).unwrap() == "AAA\n")
+        .count();
+    assert_eq!(changed, 2, "exactly the two answered files change");
+}
