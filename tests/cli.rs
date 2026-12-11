@@ -745,3 +745,266 @@ fn test_quit_after_two_answers_changes_two_files() {
         .count();
     assert_eq!(changed, 2, "exactly the two answered files change");
 }
+
+// --- E2E follow-up: real-edit editors, hostile inputs, accept-all oracle.
+// --- (Distilled from a differential old-vs-new battery: every behavior
+// --- below was checked against the pre-rewrite binary. Cases where the old
+// --- code crashed or skipped matches are pinned here as regressions.)
+
+fn write_editor_outside(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    // Editor scripts live outside the walked `--dir`: an empty-matching
+    // regex would otherwise match (and clobber) the script itself.
+    let edir = tempfile::TempDir::with_prefix("fastmodeditor.").unwrap();
+    let path = edir.path().join("editor.sh");
+    std::fs::write(&path, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (edir, path)
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_applies_then_real_edit_resumes() {
+    // `E` applies the patch, then the editor appends a line: the resumed
+    // pass sees the edited file and offers nothing more.
+    let dir = create_test_files(&[("foo.txt", "aaa\n")]);
+    let (_edir, editor) = write_editor_outside("#!/bin/sh\nprintf 'EDITED\\n' >> \"$2\"\n");
+    let assert = fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("E\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "one prompt, then done");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "AAA\nEDITED\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_only_real_edit_resumes() {
+    // `e` applies nothing; the editor's appended line is still there after
+    // the resume, and the original match is not offered again.
+    let dir = create_test_files(&[("foo.txt", "aaa\n")]);
+    let (_edir, editor) = write_editor_outside("#!/bin/sh\nprintf 'EDITED\\n' >> \"$2\"\n");
+    let assert = fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("e\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "one prompt, then done");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "aaa\nEDITED\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_then_wipe_terminates() {
+    // The editor may replace the whole file: stale resume coordinates are
+    // clamped and the run still terminates.
+    let dir = create_test_files(&[("foo.txt", "aaa\n")]);
+    let (_edir, editor) = write_editor_outside("#!/bin/sh\nprintf 'zzz\\n' > \"$2\"\n");
+    let assert = fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("E\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "one prompt, then done");
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "zzz\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_failing_editor_keeps_applied_change() {
+    // A failing editor does not roll back the applied patch: `run_editor`
+    // only reports spawn/wait errors, so the run continues past it.
+    let dir = create_test_files(&[("foo.txt", "aaa\n")]);
+    let (_edir, editor) = write_editor_outside("#!/bin/sh\nexit 3\n");
+    let assert = fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("E\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "one prompt, then done");
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "AAA\n");
+}
+
+#[test]
+fn test_invalid_utf8_file_skipped_cleanly() {
+    // A file that is not valid UTF-8 is skipped with a warning, not an
+    // error: the run succeeds and the file is untouched.
+    let dir = create_test_files(&[("foo.txt", "placeholder")]);
+    std::fs::write(dir.path().join("foo.txt"), b"ab\xff\xfe\n").unwrap();
+    let assert = fastmod_cmd()
+        .args(["ab", "AB", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 0, "no prompt for an unreadable file");
+    assert_eq!(
+        std::fs::read(dir.path().join("foo.txt")).unwrap(),
+        b"ab\xff\xfe\n"
+    );
+}
+
+#[test]
+fn test_nullable_pattern_on_multibyte_text() {
+    // Old code panicked here (`byte index is not a char boundary`): `a*`
+    // on "\né" must terminate with every position handled exactly once.
+    let dir = create_test_files(&[("foo.txt", "\né")]);
+    let assert = fastmod_cmd()
+        .args(["a*", "ab", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("\nA\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "first prompt flips to yes-to-all");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "ab\nabé"
+    );
+}
+
+#[test]
+fn test_dot_replaces_every_char_of_multibyte_text() {
+    // Old code silently skipped the char after a multibyte accept
+    // (`éabé` -> `XaXX`); every char must be replaced.
+    let dir = create_test_files(&[("foo.txt", "éabé\n")]);
+    let assert = fastmod_cmd()
+        .args([".", "X", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\ny\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 4, "one prompt per char");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "XXXX\n"
+    );
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    // Deterministic PRNG for the oracle below: same cases every run, no deps.
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+#[test]
+fn test_interactive_matches_accept_all_oracle() {
+    // Accept-everything interactively (y-per-prompt or `A`) must equal
+    // `--accept-all`, except the pinned EOF carve-out: the interactive loop
+    // never applies an empty match at end-of-file, while `replace_all` does.
+    let pats = [
+        "a", "b", "ab", "aa", "a*", "a+", "a?", "x*", ".", "[ab]+", "a|b", "(?m)^", "(?m)$",
+        "a{2}", "b*",
+    ];
+    let substs = ["X", "", "-", "ab"];
+    let pieces = ["a", "b", "\n", " ", "é"];
+    let mut rng = 0x9E3779B97F4A7C15u64;
+    for _ in 0..48 {
+        let len = (xorshift(&mut rng) % 15) as usize;
+        let mut content = String::new();
+        for _ in 0..len {
+            content.push_str(pieces[(xorshift(&mut rng) % 5) as usize]);
+        }
+        if !content.is_empty() && !content.ends_with('\n') && xorshift(&mut rng) % 10 < 7 {
+            content.push('\n');
+        }
+        let pat = pats[(xorshift(&mut rng) % pats.len() as u64) as usize];
+        let subst = substs[(xorshift(&mut rng) % substs.len() as u64) as usize];
+        let re = regex::RegexBuilder::new(pat)
+            .multi_line(true)
+            .build()
+            .unwrap();
+        let guard = if re.find("").is_some() { "\n" } else { "" };
+        let stdin = if xorshift(&mut rng).is_multiple_of(2) {
+            "y\n".repeat(64)
+        } else {
+            "A\n".to_string()
+        };
+        let interactive = create_test_files(&[("m.txt", content.as_str())]);
+        fastmod_cmd()
+            .args([pat, subst, "--dir", interactive.path().to_str().unwrap()])
+            .write_stdin(format!("{guard}{stdin}"))
+            .assert()
+            .success();
+        let got = read_to_string(interactive.path().join("m.txt")).unwrap();
+        let reference = create_test_files(&[("m.txt", content.as_str())]);
+        fastmod_cmd()
+            .args([
+                pat,
+                subst,
+                "--dir",
+                reference.path().to_str().unwrap(),
+                "--accept-all",
+            ])
+            .write_stdin(guard)
+            .assert()
+            .success();
+        let want = read_to_string(reference.path().join("m.txt")).unwrap();
+        if got == want {
+            continue;
+        }
+        // The only allowed difference is the EOF carve-out: expand the
+        // substitution on the empty match at end-of-file and require the
+        // accept-all output to be exactly the interactive output plus that.
+        let eof = re.captures_at(&content, content.len()).map(|caps| {
+            let mut expanded = String::new();
+            caps.expand(subst, &mut expanded);
+            expanded
+        });
+        assert_eq!(
+            Some(want),
+            eof.map(|suffix| format!("{got}{suffix}")),
+            "pat {pat:?} subst {subst:?} on {content:?}: interactive result must \
+             equal --accept-all, modulo the EOF empty match"
+        );
+    }
+}
+
+#[test]
+fn test_accept_all_twice_reports_nothing_second_time() {
+    // Idempotence observable through `--print-changed-files`: the first
+    // accept-all run lists the file, the second lists nothing.
+    let dir = create_test_files(&[("foo.txt", "aaa\n")]);
+    let dir_s = dir.path().to_str().unwrap();
+    let first = fastmod_cmd()
+        .args([
+            "aaa",
+            "AAA",
+            "--dir",
+            dir_s,
+            "--accept-all",
+            "--print-changed-files",
+        ])
+        .assert()
+        .success();
+    assert!(
+        String::from_utf8_lossy(&first.get_output().stdout).contains("foo.txt"),
+        "first run reports the changed file"
+    );
+    let second = fastmod_cmd()
+        .args([
+            "aaa",
+            "AAA",
+            "--dir",
+            dir_s,
+            "--accept-all",
+            "--print-changed-files",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !String::from_utf8_lossy(&second.get_output().stdout).contains("foo.txt"),
+        "second run reports nothing"
+    );
+}
