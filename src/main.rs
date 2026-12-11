@@ -662,19 +662,23 @@ impl Fastmod {
                             end_line + 1,
                             &new_contents,
                         )?;
-                        if accepted {
-                            offset = to_char_boundary(
-                                &contents,
-                                offset
-                                + mat.start()
-                                + subst.len()
-                                // Ensure forward progress when there
-                                // is a zero-length match.
-                                + if is_zero_length_match { 1 } else { 0 },
-                            );
-                        } else {
-                            // Advance to the next character after the match.
-                            offset = to_char_boundary(&contents, offset + mat.end() + 1);
+                        match accepted {
+                            Some(true) => {
+                                offset = to_char_boundary(
+                                    &contents,
+                                    offset
+                                    + mat.start()
+                                    + subst.len()
+                                    // Ensure forward progress when there
+                                    // is a zero-length match.
+                                    + if is_zero_length_match { 1 } else { 0 },
+                                );
+                            }
+                            Some(false) => {
+                                // Advance to the next character after the match.
+                                offset = to_char_boundary(&contents, offset + mat.end() + 1);
+                            }
+                            None => return Ok(()),
                         }
                     }
                 }
@@ -685,7 +689,11 @@ impl Fastmod {
         Ok(())
     }
 
-    /// Returns true if the patch was accepted, false otherwise.
+    /// Returns whether the patch was accepted, or `None` if the user asked
+    /// to skip the rest of the file.
+    ///
+    /// Accepted patches are saved to disk immediately, so skipping leaves
+    /// earlier accepts in place; it only stops asking about later matches.
     fn ask_about_patch<'a>(
         &mut self,
         path: &Path,
@@ -693,12 +701,12 @@ impl Fastmod {
         start_line: usize,
         end_line: usize,
         new: &'a str,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         terminal::clear();
 
         let diffs = self.diffs_to_print(old, new);
         if diffs.is_empty() {
-            return Ok(false);
+            return Ok(Some(false));
         }
 
         if start_line == end_line {
@@ -717,8 +725,8 @@ impl Fastmod {
         } else {
             prompt(
                 "Accept change (y = yes, \
-                 n = no, e = edit, A = yes to all, E = yes+edit, q = quit)?\n",
-                "yneAEq",
+                 n = no, s = skip file, e = edit, A = yes to all, E = yes+edit, q = quit)?\n",
+                "ynseAEq",
                 // Piped-stdin default only: an empty line resolves to 'y'.
                 // The TTY path takes no default (Enter abstains), so this
                 // must never be read as giving the interactive prompt one.
@@ -732,20 +740,21 @@ impl Fastmod {
         match user_input {
             'y' => {
                 self.save(path, new)?;
-                Ok(true)
+                Ok(Some(true))
             }
             'E' => {
                 self.save(path, new)?;
                 run_editor(path, start_line)?;
-                Ok(true)
+                Ok(Some(true))
             }
             'e' => {
                 self.record_change(path.to_owned());
                 run_editor(path, start_line)?;
-                Ok(true)
+                Ok(Some(true))
             }
             'q' => exit(0),
-            'n' => Ok(false),
+            'n' => Ok(Some(false)),
+            's' => Ok(None),
             _ => unreachable!(),
         }
     }
@@ -1237,6 +1246,11 @@ mod tests {
         assert_eq!(
             key_to_reply(KeyCode::Char('A'), no_mod, "yneAEq"),
             Some('A')
+        );
+        assert_eq!(
+            key_to_reply(KeyCode::Char('s'), no_mod, "ynseAEq"),
+            Some('s'),
+            "s skips the rest of the file"
         );
         assert_eq!(
             key_to_reply(KeyCode::Enter, no_mod, "yneAEq"),

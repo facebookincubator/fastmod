@@ -256,3 +256,18 @@ fn test_dollar_sign_in_replacement_string_with_fixed_strings() {
     let new_contents = read_to_string(file_path).unwrap();
     assert_eq!(new_contents, "$foo.bar");
 }
+
+#[test]
+fn test_skip_file_keeps_earlier_accepts() {
+    let dir = create_test_files(&[("foo.txt", "aaa\naaa\n")]);
+    fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\ns\n")
+        .assert()
+        .success();
+    let new_contents = read_to_string(dir.path().join("foo.txt")).unwrap();
+    assert_eq!(
+        new_contents, "AAA\naaa\n",
+        "accepting then skipping applies the first patch and leaves the second"
+    );
+}
