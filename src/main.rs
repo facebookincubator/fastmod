@@ -15,7 +15,6 @@
  */
 
 use std::borrow::Cow;
-use std::cmp::max;
 use std::cmp::min;
 use std::collections::HashSet;
 use std::env;
@@ -217,6 +216,14 @@ as arguments (old content, new content). Examples:
   --diff-tool 'difft --color always'"
     )]
     diff_tool: Option<String>,
+
+    #[arg(
+        short = 'C',
+        long = "context",
+        value_name = "LINES",
+        help = "Show LINES lines of context above and below each change (like grep -C). Defaults to fitting the terminal. Applies to the interactive diff display."
+    )]
+    context: Option<usize>,
 
     #[arg(index = 1, value_name = "REGEX", help = "Regular expression to match.")]
     match_regex: String,
@@ -555,6 +562,7 @@ struct Fastmod {
     no_ignore: bool,
     changed_files: Option<Vec<PathBuf>>,
     diff_tool: Option<String>,
+    context: Option<usize>,
 }
 
 impl Sink for FastmodSink {
@@ -612,6 +620,7 @@ impl Fastmod {
                 None
             },
             diff_tool,
+            context: None,
         }
     }
 
@@ -805,8 +814,6 @@ impl Fastmod {
                 _ => false,
             }
         }
-        let lines_to_print = context_lines(terminal::size().map(|(_w, h)| h));
-
         let num_prefix_lines = diffs.iter().take_while(|diff| is_same(diff)).count();
         let num_suffix_lines = diffs.iter().rev().take_while(|diff| is_same(diff)).count();
 
@@ -818,25 +825,39 @@ impl Fastmod {
         }
 
         let size_of_diff = diffs.len() - num_prefix_lines - num_suffix_lines;
-        let size_of_context = lines_to_print.saturating_sub(size_of_diff);
-        let size_of_up_context = size_of_context / 2;
-        let size_of_down_context = size_of_context / 2 + size_of_context % 2;
+        let (size_of_up_context, size_of_down_context) = match self.context {
+            Some(n) => (n, n),
+            None => {
+                let lines_to_print = context_lines(terminal::size().map(|(_w, h)| h));
+                let size_of_context = lines_to_print.saturating_sub(size_of_diff);
+                (
+                    size_of_context / 2,
+                    size_of_context / 2 + size_of_context % 2,
+                )
+            }
+        };
 
         let start_offset = num_prefix_lines.saturating_sub(size_of_up_context);
         let end_offset = min(
             diffs.len(),
-            num_prefix_lines + size_of_diff + size_of_down_context,
+            num_prefix_lines
+                .saturating_add(size_of_diff)
+                .saturating_add(size_of_down_context),
         );
 
         diffs.truncate(end_offset);
         diffs.splice(..start_offset, iter::empty());
 
         assert!(
-            diffs.len() <= max(lines_to_print, size_of_diff),
-            "changeset too long: {} > max({}, {})",
+            diffs.len()
+                <= size_of_diff
+                    .saturating_add(size_of_up_context)
+                    .saturating_add(size_of_down_context),
+            "changeset too long: {} > {} + {} + {}",
             diffs.len(),
-            lines_to_print,
-            size_of_diff
+            size_of_diff,
+            size_of_up_context,
+            size_of_down_context
         );
 
         diffs
@@ -1109,6 +1130,7 @@ fn fastmod() -> Result<()> {
         print_changed_files,
         fixed_strings,
         diff_tool,
+        context,
         match_regex,
         subst,
     } = Args::parse();
@@ -1185,14 +1207,15 @@ not what you want. Press Enter to continue anyway or Ctrl-C to quit.",
             print_changed_files,
         )
     } else {
-        Fastmod::new(
+        let mut fastmod = Fastmod::new(
             accept_all,
             hidden,
             no_ignore,
             print_changed_files,
             diff_tool,
-        )
-        .run_interactive(&regex, &matcher, &subst, dirs, file_set)
+        );
+        fastmod.context = context;
+        fastmod.run_interactive(&regex, &matcher, &subst, dirs, file_set)
     }
 }
 
@@ -1385,6 +1408,44 @@ mod tests {
             file.sync_all().unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn test_diff_explicit_context() {
+        let mut fm = Fastmod::new(false, false, false, false, None);
+        fm.context = Some(1);
+        let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
+        assert_eq!(
+            diffs,
+            vec![
+                DiffResult::Both("b", "b"),
+                DiffResult::Left("foo"),
+                DiffResult::Right("bar"),
+                DiffResult::Both("c", "c"),
+            ],
+            "explicit context shows exactly one line above and below"
+        );
+        fm.context = Some(0);
+        let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
+        assert_eq!(
+            diffs,
+            vec![DiffResult::Left("foo"), DiffResult::Right("bar")],
+            "zero context shows only changed lines"
+        );
+        fm.context = Some(usize::MAX);
+        let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
+        assert_eq!(
+            diffs,
+            vec![
+                DiffResult::Both("a", "a"),
+                DiffResult::Both("b", "b"),
+                DiffResult::Left("foo"),
+                DiffResult::Right("bar"),
+                DiffResult::Both("c", "c"),
+                DiffResult::Both("d", "d"),
+            ],
+            "huge context shows the whole diff without overflowing"
+        );
     }
 
     #[test]
