@@ -260,3 +260,445 @@ fn test_skip_file_keeps_earlier_accepts() {
         "accepting then skipping applies the first patch and leaves the second"
     );
 }
+
+#[test]
+fn test_decline_all_leaves_file_untouched() {
+    // Regression guard: declining every match changes nothing. The script
+    // is deliberately longer than the match count: a short script must never
+    // silently accept the tail.
+    let dir = create_test_files(&[("foo.txt", "aaa\naaa\n")]);
+    fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("n\nn\nn\nn\n")
+        .assert()
+        .success();
+    let new_contents = read_to_string(dir.path().join("foo.txt")).unwrap();
+    assert_eq!(new_contents, "aaa\naaa\n");
+}
+
+fn prompt_count(assert: &assert_cmd::assert::Assert) -> usize {
+    String::from_utf8_lossy(&assert.get_output().stdout)
+        .matches("Accept change")
+        .count()
+}
+
+// --- Oracle fail-first tests: each FAILS on the current per-match loop,
+// --- because it re-searches a slice of the re-read file with template-length
+// --- advances. The single-pass rewrite implements replace_all-on-original
+// --- semantics (minus the EOF empty match).
+
+#[test]
+fn test_decline_offers_adjacent_match() {
+    // Declining must offer the very next match. Today the decline advance of
+    // `mat.end() + 1` skips it: 1 prompt, file unchanged.
+    let dir = create_test_files(&[("foo.txt", "foofoo")]);
+    let assert = fastmod_cmd()
+        .args(["foo", "bar", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("n\ny\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(
+        prompt_count(&assert),
+        2,
+        "declining must not skip the neighbor"
+    );
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "foobar"
+    );
+}
+
+#[test]
+fn test_expanded_length_advance() {
+    // `-F something '$foo.bar'` on adjacent content: the template (9 bytes)
+    // is longer than the expansion (8 bytes). Today the offset overshoots
+    // into `omething` and the second match is never offered.
+    let dir = create_test_files(&[("foo.txt", "somethingsomething")]);
+    let assert = fastmod_cmd()
+        .args([
+            "-F",
+            "something",
+            "$foo.bar",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .write_stdin("y\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(
+        prompt_count(&assert),
+        2,
+        "both adjacent matches are offered"
+    );
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "$foo.bar$foo.bar"
+    );
+}
+
+#[test]
+fn test_caret_anchors_at_real_line_starts() {
+    // Today the re-search runs on `&contents[offset..]`, so `^` spuriously
+    // matches at a mid-line slice start: 2 prompts, `barbar`.
+    let dir = create_test_files(&[("foo.txt", "foofoo")]);
+    let assert = fastmod_cmd()
+        .args(["^foo", "bar", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "only the real line start matches");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "barfoo"
+    );
+}
+
+#[test]
+fn test_capture_expansion_advance() {
+    // `(a)b` → `${1}`: the expansion (`a`) is shorter than the template
+    // (`${1}`). Today the template-length advance ends the scan early.
+    let dir = create_test_files(&[("foo.txt", "abab")]);
+    let assert = fastmod_cmd()
+        .args(["(a)b", "${1}", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "both matches are offered");
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "aa");
+}
+
+#[test]
+fn test_dollar_at_eof_not_offered() {
+    // `$` matching only at EOF with no trailing newline: today the loop
+    // lands exactly on the EOF empty match (1 prompt ⇒ `abX`). The oracle
+    // skips empty matches at `start == len`: 0 prompts, file unchanged.
+    // (The leading newline feeds the "matches the empty string" warning,
+    // which reads one stdin line before searching.)
+    let dir = create_test_files(&[("foo.txt", "ab")]);
+    let assert = fastmod_cmd()
+        .args(["$", "X", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 0, "EOF empty match is not offered");
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "ab");
+}
+
+#[test]
+fn test_multibyte_boundary_guard() {
+    // Length-changing replacement next to multibyte text must not panic or
+    // split a character: the stale-buffer `to_char_boundary` has no second
+    // buffer to be stale on anymore.
+    let dir = create_test_files(&[("foo.txt", "éé")]);
+    let assert = fastmod_cmd()
+        .args(["é", "éé", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2);
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "éééé");
+}
+
+#[cfg(unix)]
+fn write_noop_editor(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.path().join("noop-editor.sh");
+    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_resumes_without_reprompts() {
+    // `n`, then `E` with an editor that changes nothing: resuming must not
+    // revisit the declined match (restart-from-top would prompt 3 times).
+    let dir = create_test_files(&[("foo.txt", "aaa\naaa\n")]);
+    let editor = write_noop_editor(&dir);
+    let assert = fastmod_cmd()
+        .args(["aaa", "AAA", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("n\nE\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "no match is asked twice");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "aaa\nAAA\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_after_length_change_resume_position() {
+    // Accept (length-changing), then `e` with a no-op editor: the resume
+    // position is in disk coordinates — output emitted so far plus the
+    // template advance — so the second match is offered exactly once.
+    // (`e` applies nothing: the file keeps the first accept only.)
+    let dir = create_test_files(&[("foo.txt", "aaa\naaa\n")]);
+    let editor = write_noop_editor(&dir);
+    let assert = fastmod_cmd()
+        .args(["aaa", "AAAA", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("y\ne\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(
+        prompt_count(&assert),
+        2,
+        "second match offered exactly once"
+    );
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "AAAA\naaa\n"
+    );
+}
+
+#[test]
+fn test_flip_tail_noop_records_once() {
+    // `(a)|(b)` -> `$1`: "b" really changes (to ""), "a" is a no-op. `A` on
+    // the first prompt flips to yes-to-all; the no-op tail must not save or
+    // record again, matching the old path (whose empty-diff check returned
+    // before saving). The flip accept records the file exactly once.
+    // (`--accept-all` no-op recording is separate pre-existing `fast_patch`
+    // behavior, untouched by this diff.)
+    let dir = create_test_files(&[("foo.txt", "b\na\n")]);
+    let assert = fastmod_cmd()
+        .args([
+            "(a)|(b)",
+            "$1",
+            "--print-changed-files",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .write_stdin("A\n")
+        .assert()
+        .success();
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "\na\n");
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
+    // The diff header also names the file (with a `:line` suffix), and the
+    // kickover's screen-clear escape glues to the first listing line, so
+    // strip escapes and count only bare path lines: those come from the
+    // changed-files listing.
+    let listed = dir.path().join("foo.txt").to_string_lossy().into_owned();
+    assert_eq!(
+        stdout
+            .lines()
+            .map(|l| l.replace("\u{1b}[2J", ""))
+            .filter(|l| *l == listed)
+            .count(),
+        1,
+        "flip file reported exactly once, got: {stdout}"
+    );
+}
+
+#[test]
+fn test_multiline_match_header_shows_match_range() {
+    // Parity with the old index_to_row_col header: the header spans the
+    // MATCHED range, even when the expansion is a single line.
+    let dir = create_test_files(&[("foo.txt", "foo\nbar\n")]);
+    let assert = fastmod_cmd()
+        .args(["foo\nbar", "baz", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("n\n")
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
+    let headers: Vec<String> = stdout
+        .lines()
+        .map(|l| l.replace("\u{1b}[2J", ""))
+        .filter(|l| l.contains("foo.txt:"))
+        .collect();
+    assert_eq!(
+        headers,
+        [format!("{}:1-2", dir.path().join("foo.txt").display())],
+        "multiline match shows its range, got: {stdout}"
+    );
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "foo\nbar\n"
+    );
+}
+
+#[test]
+fn test_expansion_newlines_do_not_extend_header() {
+    // Reverse parity: a single-line match keeps a single-line header, even
+    // when the expansion spans lines.
+    let dir = create_test_files(&[("qux.txt", "qux\n")]);
+    let assert = fastmod_cmd()
+        .args(["qux", "a\nb", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("n\n")
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
+    let headers: Vec<String> = stdout
+        .lines()
+        .map(|l| l.replace("\u{1b}[2J", ""))
+        .filter(|l| l.contains("qux.txt:"))
+        .collect();
+    assert_eq!(
+        headers,
+        [format!("{}:1", dir.path().join("qux.txt").display())],
+        "single-line match keeps its header, got: {stdout}"
+    );
+    assert_eq!(read_to_string(dir.path().join("qux.txt")).unwrap(), "qux\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_multibyte_match_offered_once() {
+    // `é` is 2 bytes with a 1-byte substitution: after `e` the resume lands
+    // mid-codepoint. Rounding must go forward past the match (as the old
+    // `to_char_boundary` did) — rounding back re-offers the same match, and
+    // every further `e` repeats the loop.
+    let dir = create_test_files(&[("uni.txt", "é\n")]);
+    let editor = write_noop_editor(&dir);
+    let assert = fastmod_cmd()
+        .args(["é", "e", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("e\ne\nq\n")
+        .assert()
+        .success();
+    assert_eq!(
+        prompt_count(&assert),
+        1,
+        "multibyte match asked exactly once"
+    );
+    assert_eq!(read_to_string(dir.path().join("uni.txt")).unwrap(), "é\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_resume_offers_straddling_match() {
+    // Greedy `a.*b` on "abab": after `e` (nothing applied) the resume sits
+    // inside the first match's span. The old suffix search offered the match
+    // starting there; dropping it loses a prompt the user never answered.
+    let dir = create_test_files(&[("foo.txt", "abab")]);
+    let editor = write_noop_editor(&dir);
+    let assert = fastmod_cmd()
+        .args(["a.*b", "X", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("e\nn\n")
+        .assert()
+        .success();
+    assert_eq!(
+        prompt_count(&assert),
+        2,
+        "straddling match is still offered"
+    );
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "abab");
+}
+#[test]
+fn test_silent_tail_skips_empty_after_nonempty_match() {
+    // `a*` on "aab": the crate iterator yields [0,2),[3,3) and never the
+    // empty match at 2, so the silent tail (after `A`) must not write an
+    // extra `X` there. (The trailing empty at EOF stays skipped:
+    // pre-existing carve-out, so the result is "Xb", not "XbX". The leading
+    // newline answers the empty-regex guard; `A` flips to yes-to-all.)
+    let dir = create_test_files(&[("foo.txt", "aab")]);
+    let assert = fastmod_cmd()
+        .args(["a*", "X", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("\nA\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "only the first match prompts");
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "Xb");
+}
+
+#[test]
+fn test_silent_tail_applies_each_line_start_once() {
+    // `(?m)^` on two lines: the silent tail applies each line start exactly
+    // once — an empty match found past the cursor must still advance past
+    // its char, or the next search finds it again.
+    let dir = create_test_files(&[("foo.txt", "ab\ncd\n")]);
+    let assert = fastmod_cmd()
+        .args(["(?m)^", "// ", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("\nA\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "only the first match prompts");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "// ab\n// cd\n"
+    );
+}
+
+#[test]
+fn test_prompted_line_starts_asked_once() {
+    // Prompted half of the same rule: each line start is asked once.
+    let dir = create_test_files(&[("foo.txt", "ab\ncd\n")]);
+    let assert = fastmod_cmd()
+        .args(["(?m)^", "// ", "--dir", dir.path().to_str().unwrap()])
+        .write_stdin("y\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "each line start asked once");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "// ab\n// cd\n"
+    );
+}
+fn write_noop_editor_outside() -> (tempfile::TempDir, std::path::PathBuf) {
+    // The editor script must live outside the walked `--dir`: an
+    // empty-matching regex would otherwise match (and clobber) it.
+    let edir = tempfile::TempDir::with_prefix("fastmodeditor.").unwrap();
+    let path = edir.path().join("noop-editor.sh");
+    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (edir, path)
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_empty_match_advances_past() {
+    // `E` on the empty `$` match must step past it (the old `+1 if
+    // zero-length` advance): without the step the same line end is offered
+    // again and `y` would apply the replacement twice on one line.
+    let dir = create_test_files(&[("foo.txt", "ab\ncd\n")]);
+    let (_edir, editor) = write_noop_editor_outside();
+    let assert = fastmod_cmd()
+        .args(["(?m)$", "X", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("\nE\nn\nn\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "no line end asked twice");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "abX\ncd\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_empty_match_xstar_advances_past() {
+    // Same rule for `E` on `x*`: after handling the empty match before `a`,
+    // the resume moves on instead of re-offering the same spot.
+    let dir = create_test_files(&[("foo.txt", "ab")]);
+    let (_edir, editor) = write_noop_editor_outside();
+    let assert = fastmod_cmd()
+        .args(["x*", "-", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("\nE\nn\nn\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "same spot not asked twice");
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "-ab");
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_only_empty_match_advances_past() {
+    // And for `e`: the resume steps past the handled empty match instead
+    // of offering the same position again.
+    let dir = create_test_files(&[("foo.txt", "ab")]);
+    let (_edir, editor) = write_noop_editor_outside();
+    let assert = fastmod_cmd()
+        .args(["x*", "-", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("\ne\nn\nn\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "same spot not asked twice");
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), "ab");
+}

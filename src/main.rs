@@ -486,19 +486,6 @@ fn walk_builder_with_file_set(dirs: Vec<&str>, file_set: Option<FileSet>) -> Res
     Ok(builder)
 }
 
-/// Convert a 0-based character offset to 0-based line number and column.
-fn index_to_row_col(s: &str, index: usize) -> (usize, usize) {
-    let chunk = &s[..index];
-    let line_num = chunk.chars().filter(|x| x == &'\n').count();
-    let last_newline = if let Some(result) = chunk.rfind('\n') {
-        result as isize
-    } else {
-        -1
-    };
-    let col = index as isize - last_newline - 1;
-    (line_num, col as usize)
-}
-
 fn display_warning(error: &Error) -> DisplayWarning {
     DisplayWarning { inner: error }
 }
@@ -565,6 +552,22 @@ struct Fastmod {
     context: Option<usize>,
 }
 
+/// What the user decided for one patch. `q` quits the process inside
+/// `ask_about_patch` and never produces a verdict, so there is deliberately
+/// no Quit variant.
+enum PatchVerdict {
+    /// Apply the replacement (`y`, and `A` once yes-to-all is set).
+    Applied,
+    /// Apply, then the user edited the file in `$EDITOR` (`E`).
+    AppliedThenEdited,
+    /// The user edited the file without applying (`e`).
+    EditedOnly,
+    /// Skip this match (`n`, or an empty diff that needs no prompt).
+    Declined,
+    /// Skip the rest of the file (`s`).
+    SkipFile,
+}
+
 impl Sink for FastmodSink {
     type Error = std::io::Error;
 
@@ -578,24 +581,29 @@ impl Sink for FastmodSink {
     }
 }
 
-fn to_char_boundary(s: &str, mut index: usize) -> usize {
-    while index < s.len() && !s.is_char_boundary(index) {
-        index += 1;
-    }
-    debug_assert!(
-        index > s.len() || s.is_char_boundary(index),
-        "index: {}, len: {}",
-        index,
-        s.len()
-    );
-    index
-}
-
 fn backward_to_char_boundary(s: &str, mut index: usize) -> usize {
     while !s.is_char_boundary(index) {
         index -= 1;
     }
     index
+}
+
+fn to_char_boundary(s: &str, mut index: usize) -> usize {
+    while !s.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// Next search offset after a match: past its end, or past the following
+/// character when the match was empty (mirroring `captures_iter`, which
+/// would otherwise yield the same empty match forever).
+fn advance_past(contents: &str, m_start: usize, m_end: usize) -> usize {
+    if m_start == m_end {
+        to_char_boundary(contents, m_end + 1)
+    } else {
+        m_end
+    }
 }
 
 fn context_lines(terminal_height: Option<usize>) -> usize {
@@ -670,74 +678,146 @@ impl Fastmod {
         path: &Path,
         mut contents: String,
     ) -> Result<()> {
-        // Overall flow:
-        // 0) offset = 0.
-        // 1) Find next patch from *current* contents of the file at
-        //    given offset. If none, we are done.
-        // 2) Set the offset to the start of the previous patch + 1.
-        // 3) Ask the user to make a modification to the file.
-        // 4) Re-read the file. (User may have made arbitrary edits!)
-        let mut offset = 0;
-        while offset < contents.len() {
-            {
-                let mat = regex.find(&contents[offset..]);
-                match mat {
-                    None => break,
-                    Some(mat) => {
-                        let mut new_contents = contents[..offset].to_string();
-                        let new_trailing_contents = regex.replace(&contents[offset..], subst);
-                        new_contents.push_str(&new_trailing_contents);
-                        // Zero-length matches can happen with any
-                        // regex that matches the empty string,
-                        // such as `a?` or the empty regex.
-                        let is_zero_length_match = mat.end() == mat.start();
-                        let (start_line, _) = index_to_row_col(&contents, mat.start() + offset);
-                        let (end_line, _) = index_to_row_col(
-                            &contents,
-                            // Avoid generating index of -1 when start
-                            // == end == offset = 0 for a zero-length
-                            // match.
-                            backward_to_char_boundary(
-                                &contents,
-                                mat.end() + offset - if is_zero_length_match { 0 } else { 1 },
-                            ),
-                        );
-                        let accepted = self.ask_about_patch(
-                            path,
-                            &contents,
-                            start_line + 1,
-                            end_line + 1,
-                            &new_contents,
-                        )?;
-                        match accepted {
-                            Some(true) => {
-                                offset = to_char_boundary(
-                                    &contents,
-                                    offset
-                                    + mat.start()
-                                    + subst.len()
-                                    // Ensure forward progress when there
-                                    // is a zero-length match.
-                                    + if is_zero_length_match { 1 } else { 0 },
-                                );
-                            }
-                            Some(false) => {
-                                // Advance to the next character after the match.
-                                offset = to_char_boundary(&contents, offset + mat.end() + 1);
-                            }
-                            None => return Ok(()),
-                        }
-                    }
+        // Single pass over each snapshot of the file: matching, prompting,
+        // and output building all walk forward together, so each match costs
+        // O(match) instead of O(file). The user can still edit the file
+        // mid-run (`e`/`E`); only then is it re-read, and the pass resumes
+        // at a defined position past the already-answered matches.
+        let mut pos = 0;
+        loop {
+            match self.apply_patches_pass(regex, subst, path, &contents, pos)? {
+                None => return Ok(()),
+                Some(resume) => {
+                    contents = read_to_string(path)?;
+                    pos = to_char_boundary(&contents, resume.min(contents.len()));
                 }
             }
-            // re-open file in case contents changed.
-            contents = read_to_string(path)?;
         }
-        Ok(())
     }
 
-    /// Returns whether the patch was accepted, or `None` if the user asked
-    /// to skip the rest of the file.
+    /// One prompt pass over `contents` starting at `pos`.
+    ///
+    /// Returns the resume position when the user edited the file (`E`/`e`):
+    /// the caller re-reads the file and restarts the pass there. Returns
+    /// `None` when every match has been answered. The disk is always current
+    /// on return: every accept saves through `ask_about_patch`.
+    fn apply_patches_pass(
+        &mut self,
+        regex: &Regex,
+        subst: &str,
+        path: &Path,
+        contents: &str,
+        pos: usize,
+    ) -> Result<Option<usize>> {
+        let mut last = 0;
+        let mut output = String::new();
+        let mut line_count = 0usize;
+        let mut pending = false;
+        // The current full-file state, for the diff display and `save()`.
+        // It starts as a copy of the snapshot and only moves forward on
+        // accepts, so every prompted diff spans exactly one patch: diffing
+        // each candidate against the original snapshot would make prompt N
+        // show N-1 stale hunks and the pass quadratic.
+        let mut current = contents.to_owned();
+        // Matches arrive in order from `pos` (nonzero only after an edit
+        // resume, always a char boundary after forward rounding), so a match
+        // straddling the resume point is still found — the old suffix search
+        // found it too. The loop ends on the empty match at EOF.
+        let mut search_from = pos;
+        // End of the last yielded non-empty match: an empty match starting
+        // there is never yielded by the crate iterator (e.g. `a*` on "aab"
+        // yields [0,2),[3,3), never [2,2)), so the loop skips it too.
+        let mut prev_nonempty_end: Option<usize> = None;
+        while let Some(caps) = regex.captures_at(contents, search_from) {
+            let m = caps.get(0).unwrap();
+            let (m_start, m_end) = (m.start(), m.end());
+            if m_start == m_end && m_start == contents.len() {
+                break;
+            }
+            if m_start == m_end && prev_nonempty_end == Some(m_start) {
+                search_from = to_char_boundary(contents, m_end + 1);
+                continue;
+            }
+            prev_nonempty_end = if m_start == m_end { None } else { Some(m_end) };
+            // The gap is undecided no longer: output ends at `m_start`.
+            output.push_str(&contents[last..m_start]);
+            line_count += contents[last..m_start].matches('\n').count();
+            let start_line = line_count + 1;
+            let mut expanded = String::new();
+            caps.expand(subst, &mut expanded);
+            // End line of the MATCHED range in current-file coordinates: the
+            // row of the match's last byte (parity with the old
+            // index_to_row_col rule, which read the pre-replacement text).
+            // A match spanning lines shows a range even when the expansion
+            // is a single line, and vice versa. Back off to a char boundary
+            // first: the last byte may sit inside a multibyte character.
+            let match_end =
+                backward_to_char_boundary(contents, m_end.saturating_sub(1).max(m_start));
+            let end_line = start_line + contents[m_start..match_end].matches('\n').count();
+            if self.yes_to_all {
+                // No prompt (initial `--accept-all` or mid-file `A`): apply
+                // silently. Unlike the prompted path this prints no diff;
+                // the single save below covers the whole tail. A no-op
+                // expansion (equal to the matched text) applies nothing, so
+                // the file is neither rewritten nor reported as changed —
+                // the prompted path's empty-diff check does the same.
+                if expanded != contents[m_start..m_end] {
+                    output.push_str(&expanded);
+                    pending = true;
+                } else {
+                    output.push_str(&contents[m_start..m_end]);
+                }
+                line_count += contents[m_start..m_end].matches('\n').count();
+                last = m_end;
+                search_from = advance_past(contents, m_start, m_end);
+                continue;
+            }
+            // Full candidate file: the diff display and `save()` need it.
+            // Diffing against `current` (not the snapshot) keeps every
+            // prompt at one hunk, exactly as the old re-read loop showed.
+            let mut new_contents = String::with_capacity(contents.len() + expanded.len());
+            new_contents.push_str(&output);
+            new_contents.push_str(&expanded);
+            new_contents.push_str(&contents[m_end..]);
+            match self.ask_about_patch(path, &current, start_line, end_line, &new_contents)? {
+                PatchVerdict::Applied => {
+                    output.push_str(&expanded);
+                    line_count += expanded.matches('\n').count();
+                    last = m_end;
+                    search_from = advance_past(contents, m_start, m_end);
+                    pending = false;
+                    current = new_contents;
+                }
+                // The file changed under us; the resume positions below are
+                // in the re-read file's coordinates.
+                PatchVerdict::AppliedThenEdited => {
+                    // Ensure forward progress when the handled match was
+                    // zero-length (the old `+1 if zero-length` advance),
+                    // else the same empty match is offered again.
+                    let step = usize::from(m_start == m_end);
+                    return Ok(Some(output.len() + expanded.len() + step));
+                }
+                PatchVerdict::EditedOnly => {
+                    let step = usize::from(m_start == m_end);
+                    return Ok(Some(output.len() + subst.len() + step));
+                }
+                PatchVerdict::Declined => {
+                    output.push_str(&contents[m_start..m_end]);
+                    line_count += contents[m_start..m_end].matches('\n').count();
+                    last = m_end;
+                    search_from = advance_past(contents, m_start, m_end);
+                }
+                PatchVerdict::SkipFile => return Ok(None),
+            }
+        }
+        if pending {
+            output.push_str(&contents[last..]);
+            self.save(path, &output)?;
+        }
+        Ok(None)
+    }
+
+    /// Ask about one patch, returning the verdict.
     ///
     /// Accepted patches are saved to disk immediately, so skipping leaves
     /// earlier accepts in place; it only stops asking about later matches.
@@ -748,12 +828,12 @@ impl Fastmod {
         start_line: usize,
         end_line: usize,
         new: &'a str,
-    ) -> Result<Option<bool>> {
+    ) -> Result<PatchVerdict> {
         terminal::clear();
 
         let diffs = self.diffs_to_print(old, new);
         if diffs.is_empty() {
-            return Ok(Some(false));
+            return Ok(PatchVerdict::Declined);
         }
 
         if start_line == end_line {
@@ -787,21 +867,21 @@ impl Fastmod {
         match user_input {
             'y' => {
                 self.save(path, new)?;
-                Ok(Some(true))
+                Ok(PatchVerdict::Applied)
             }
             'E' => {
                 self.save(path, new)?;
                 run_editor(path, start_line)?;
-                Ok(Some(true))
+                Ok(PatchVerdict::AppliedThenEdited)
             }
             'e' => {
                 self.record_change(path.to_owned());
                 run_editor(path, start_line)?;
-                Ok(Some(true))
+                Ok(PatchVerdict::EditedOnly)
             }
             'q' => exit(0),
-            'n' => Ok(Some(false)),
-            's' => Ok(None),
+            'n' => Ok(PatchVerdict::Declined),
+            's' => Ok(PatchVerdict::SkipFile),
             _ => unreachable!(),
         }
     }
@@ -1388,15 +1468,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_index_to_row_col() {
-        assert_eq!(index_to_row_col("abc", 1), (0, 1));
-        assert_eq!(index_to_row_col("abc\ndef", 2), (0, 2));
-        assert_eq!(index_to_row_col("abc\ndef", 3), (0, 3));
-        assert_eq!(index_to_row_col("abc\ndef", 4), (1, 0));
-        assert_eq!(index_to_row_col("abc\ndef\nghi", 8), (2, 0));
-    }
-
     fn create_test_files<'a>(
         names_and_contents: impl IntoIterator<Item = &'a (&'a str, &'a str)>,
     ) -> TempDir {
@@ -1505,5 +1576,20 @@ mod tests {
             .unwrap();
         let contents = read_to_string(file_path).unwrap();
         assert_eq!(contents, "foofoo");
+    }
+
+    #[test]
+    fn test_multimatch_accept_all_content() {
+        // Regression guard: 200 newline-separated (non-adjacent), unanchored
+        // matches with a `$`-free subst must all apply with exact content.
+        let before = "foo\n".repeat(200);
+        let dir = create_test_files(&[("foo.txt", before.as_str())]);
+        let file_path = dir.path().join("foo.txt");
+        let regex = RegexBuilder::new("foo").multi_line(true).build().unwrap();
+        let mut fm = Fastmod::new(true, false, false, false, None);
+        fm.present_and_apply_patches(&regex, "bar", &file_path, before)
+            .unwrap();
+        let contents = read_to_string(file_path).unwrap();
+        assert_eq!(contents, "bar\n".repeat(200));
     }
 }
