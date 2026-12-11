@@ -13,6 +13,7 @@ license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1.0"
+argfile = "1.0.0"
 clap = "4.6.0"
 crossterm = "0.29"
 diff = "0.1.11"

@@ -39,6 +39,7 @@ use std::thread;
 use anyhow::Context;
 use anyhow::Error;
 use anyhow::ensure;
+use argfile::Argument;
 use clap::Parser;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
@@ -107,7 +108,15 @@ A consequence of this syntax is that the use of single quotes instead
 of double quotes around the replacment text is important, because the
 bash shell itself cares about the $ character in double-quoted
 strings. If you must double-quote your input text, be careful to
-escape $ characters properly!"
+escape $ characters properly!
+
+Any path argument, whether to --dir or a positional path, may be given
+as @FILE to read more arguments from FILE, one per line (handy for long
+file lists, e.g. from `xbgs -l`). Relative paths resolve against the
+current directory. Expansion is single-level: `@FILE`
+lines inside FILE are literal paths, not expanded further. The match
+regex and replacement are never expanded, so `@`-prefixed patterns
+like `@property` keep working."
 )]
 struct Args {
     #[arg(
@@ -365,6 +374,35 @@ fn prompt_single_key(prompt_text: &str, letters: &str) -> Result<char> {
             return Ok(reply);
         }
     }
+}
+
+/// Expand `@FILE` values in already-parsed path arguments to the arguments
+/// listed in FILE (one per line, resolved against the current directory).
+/// Expansion is single-level, like response files in most tools: a `@FILE`
+/// files in most tools: a `@FILE` line inside an argfile splices as a
+/// literal path and is never expanded again, so cyclic argfiles terminate
+/// instead of hanging. Only path arguments are expanded: the match regex
+/// and substitution pass through untouched, so `@`-prefixed patterns like
+/// `@property` keep working.
+fn expand_path_args(values: Vec<String>) -> Result<Vec<String>> {
+    let mut expanded = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(rest) = value.strip_prefix(argfile::PREFIX) else {
+            expanded.push(value);
+            continue;
+        };
+        let contents =
+            read_to_string(rest).with_context(|| format!("Unable to read argfile {rest:?}"))?;
+        expanded.extend(
+            argfile::parse_fromfile(&contents, argfile::PREFIX)
+                .into_iter()
+                .map(|arg| match arg {
+                    Argument::PassThrough(arg) => arg.to_string_lossy().into_owned(),
+                    Argument::Path(path) => path.to_string_lossy().into_owned(),
+                }),
+        );
+    }
+    Ok(expanded.into_iter().filter(|s| !s.is_empty()).collect())
 }
 
 fn prompt(prompt_text: &str, letters: &str, default: Option<char>) -> Result<char> {
@@ -1074,6 +1112,9 @@ fn fastmod() -> Result<()> {
         match_regex,
         subst,
     } = Args::parse();
+    let had_paths = !dir.is_empty() || !file_or_dir.is_empty();
+    let dir = expand_path_args(dir)?;
+    let file_or_dir = expand_path_args(file_or_dir)?;
     let dirs = {
         let mut dirs: Vec<_> = dir
             .iter()
@@ -1081,6 +1122,10 @@ fn fastmod() -> Result<()> {
             .chain(file_or_dir.iter().map(String::as_str))
             .collect();
         if dirs.is_empty() {
+            ensure!(
+                !had_paths,
+                "path arguments expanded to nothing; refusing to search the current directory"
+            );
             dirs.push(".");
         }
         dirs
@@ -1154,6 +1199,7 @@ not what you want. Press Enter to continue anyway or Ctrl-C to quit.",
 fn main() {
     if let Err(e) = fastmod() {
         eprint!("{:?}", e);
+        exit(1);
     }
 }
 
@@ -1229,6 +1275,33 @@ mod tests {
             Some('q'),
             "with SIGINT disabled, Ctrl-C is the only way out of any prompt"
         );
+    }
+
+    #[test]
+    fn test_expand_path_args() {
+        let dir = create_test_files(&[("files.txt", "a.txt\n\nb.txt\n")]);
+        let inner = dir.path().join("files.txt");
+        let outer = dir.path().join("outer.txt");
+        std::fs::write(&outer, format!("@{}\nc.txt\n", inner.display()))
+            .expect("should write test file");
+        assert_eq!(
+            expand_path_args(vec![format!("@{}", outer.display()), "plain".into()]).unwrap(),
+            vec![
+                inner.to_string_lossy().into_owned(),
+                "c.txt".to_owned(),
+                "plain".to_owned(),
+            ],
+            "argfiles splice one argument per line; nested @FILEs stay literal"
+        );
+        let cyc = dir.path().join("cyc.txt");
+        std::fs::write(&cyc, format!("@{}", cyc.display())).expect("should write test file");
+        assert_eq!(
+            expand_path_args(vec![format!("@{}", cyc.display())]).unwrap(),
+            vec![cyc.to_string_lossy().into_owned()],
+            "self-referencing argfiles expand a single level and terminate"
+        );
+        expand_path_args(vec!["@/nonexistent".into()])
+            .expect_err("missing argfile is a hard error");
     }
 
     #[test]
