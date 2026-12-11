@@ -21,6 +21,10 @@ use std::io::Write;
 use assert_cmd::Command;
 use tempfile::TempDir;
 
+fn fastmod_cmd() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_fastmod"))
+}
+
 fn create_test_files<'a>(
     names_and_contents: impl IntoIterator<Item = &'a (&'a str, &'a str)>,
 ) -> TempDir {
@@ -37,8 +41,7 @@ fn create_test_files<'a>(
 #[test]
 fn test_simple_replace_all() {
     let dir = create_test_files(&[("file1.c", "foo\nfoo blah foo")]);
-    Command::cargo_bin("fastmod")
-        .unwrap()
+    fastmod_cmd()
         .args([
             "foo",
             "bar",
@@ -60,8 +63,7 @@ fn test_glob_matches() {
         ("skip.rs", "i should be skipped but i am still awesome"),
     ]);
 
-    Command::cargo_bin("fastmod")
-        .unwrap()
+    fastmod_cmd()
         .args([
             "awesome",
             "great",
@@ -89,8 +91,7 @@ fn test_glob_matches() {
 fn test_fixed_strings() {
     let dir = create_test_files(&[("file1.txt", "foo+bar\nfoooobar")]);
     let file_path = dir.path().join("file1.txt");
-    Command::cargo_bin("fastmod")
-        .unwrap()
+    fastmod_cmd()
         .args([
             "foo+bar",
             "baz",
@@ -123,8 +124,7 @@ fn test_print_changed_files() {
             expected_changed_files.push(path.as_os_str().to_string_lossy().into_owned());
         }
     }
-    Command::cargo_bin("fastmod")
-        .unwrap()
+    fastmod_cmd()
         .args([
             "foo",
             "baz",
@@ -140,8 +140,7 @@ fn test_print_changed_files() {
 #[test]
 fn test_empty_contents() {
     let dir = create_test_files(&[("foo.txt", "foo")]);
-    Command::cargo_bin("fastmod")
-        .unwrap()
+    fastmod_cmd()
         .args(["foo", "baz", "--dir", dir.path().to_str().unwrap()])
         .write_stdin("n\n")
         .assert()
@@ -165,11 +164,7 @@ fn test_hidden_files() {
             args.push("--hidden");
         }
 
-        Command::cargo_bin("fastmod")
-            .unwrap()
-            .args(&args)
-            .assert()
-            .success();
+        fastmod_cmd().args(&args).assert().success();
         let file_path = dir.path().join(".hidden");
         let contents = read_to_string(file_path).unwrap();
         if hidden {
@@ -199,11 +194,7 @@ fn test_no_ignore_files() {
             args.push("--no-ignore");
         }
 
-        Command::cargo_bin("fastmod")
-            .unwrap()
-            .args(&args)
-            .assert()
-            .success();
+        fastmod_cmd().args(&args).assert().success();
 
         let file_path_regular = dir.path().join("not-ignored.txt");
         let contents_regular = read_to_string(file_path_regular).unwrap();
@@ -223,8 +214,7 @@ fn test_no_ignore_files() {
 fn test_replace_next_to_unicode_character() {
     let contents = "I have “unicodequotes”";
     let dir = create_test_files(&[("foo.txt", contents)]);
-    Command::cargo_bin("fastmod")
-        .unwrap()
+    fastmod_cmd()
         .args([
             "quotes",
             "characters",
@@ -240,8 +230,7 @@ fn test_replace_next_to_unicode_character() {
 fn test_dollar_sign_in_replacement_string_with_fixed_strings() {
     let contents = "something";
     let dir = create_test_files(&[("foo.txt", contents)]);
-    Command::cargo_bin("fastmod")
-        .unwrap()
+    fastmod_cmd()
         .args([
             "-F",
             "something",
