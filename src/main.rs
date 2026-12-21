@@ -24,7 +24,6 @@ use std::fs::read_to_string;
 use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
-use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -46,7 +45,6 @@ use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
-use diff::Result as DiffResult;
 use grep::regex::RegexMatcher;
 use grep::regex::RegexMatcherBuilder;
 use grep::searcher::BinaryDetection;
@@ -59,13 +57,14 @@ use ignore::WalkState;
 use ignore::overrides::OverrideBuilder;
 use regex::Regex;
 use regex::RegexBuilder;
+use similar::{ChangeTag, InlineChangeMode, InlineChangeOptions, TextDiff};
 use tempfile::NamedTempFile;
 
 mod terminal;
 
 use rprompt::prompt_reply_from_bufread;
 
-use crate::terminal::Color;
+use crate::terminal::{Color, fg, print_colored_bold, reset};
 
 type Result<T> = ::std::result::Result<T, Error>;
 
@@ -488,7 +487,7 @@ fn walk_builder_with_file_set(dirs: Vec<&str>, file_set: Option<FileSet>) -> Res
     Ok(builder)
 }
 
-fn display_warning(error: &Error) -> DisplayWarning {
+fn display_warning(error: &Error) -> DisplayWarning<'_> {
     DisplayWarning { inner: error }
 }
 
@@ -610,6 +609,42 @@ fn advance_past(contents: &str, m_start: usize, m_end: usize) -> usize {
 
 fn context_lines(terminal_height: Option<usize>) -> usize {
     terminal_height.unwrap_or(25).saturating_sub(20)
+}
+
+/// A single rendered line from a diff, with inline emphasis information.
+/// Each segment is (emphasized, text). Emphasized segments are the
+/// intra-line changed characters; unemphasized segments are context.
+#[derive(Debug, PartialEq)]
+struct DiffLine {
+    tag: ChangeTag,
+    segments: Vec<(bool, String)>,
+    missing_newline: bool,
+}
+
+/// Returns the diff lines to display for a change from `orig` to `edit`,
+/// showing up to `context` unchanged lines around each change.
+fn diff_lines(orig: &str, edit: &str, context: usize) -> Vec<DiffLine> {
+    let diff = TextDiff::from_lines(orig, edit);
+    let mut options = InlineChangeOptions::new();
+    options.mode(InlineChangeMode::Chars).semantic_cleanup(true);
+
+    let mut result = Vec::new();
+    // grouped_ops computes `context * 2`, so clamp to keep a huge -C from overflowing.
+    for ops in diff.grouped_ops(context.min(usize::MAX / 2)) {
+        for op in ops {
+            for change in diff.iter_inline_changes_with_options(&op, options) {
+                result.push(DiffLine {
+                    tag: change.tag(),
+                    segments: change
+                        .iter_strings_lossy()
+                        .map(|(emp, s)| (emp, s.into_owned()))
+                        .collect(),
+                    missing_newline: change.missing_newline(),
+                });
+            }
+        }
+    }
+    result
 }
 
 impl Fastmod {
@@ -833,8 +868,8 @@ impl Fastmod {
     ) -> Result<PatchVerdict> {
         terminal::clear();
 
-        let diffs = self.diffs_to_print(old, new);
-        if diffs.is_empty() {
+        // short-circuit if there are no changes to be reviewed
+        if old == new {
             return Ok(PatchVerdict::Declined);
         }
 
@@ -847,7 +882,7 @@ impl Fastmod {
         if let Some(ref diff_tool) = self.diff_tool {
             self.run_external_diff(old, new, diff_tool)?;
         } else {
-            self.print_diff(&diffs);
+            self.print_diff(old, new);
         }
         let mut user_input = if self.yes_to_all {
             'y'
@@ -888,77 +923,33 @@ impl Fastmod {
         }
     }
 
-    fn diffs_to_print<'a>(&self, orig: &'a str, edit: &'a str) -> Vec<DiffResult<&'a str>> {
-        let mut diffs = diff::lines(orig, edit);
-        fn is_same(x: &DiffResult<&str>) -> bool {
-            match x {
-                DiffResult::Both(..) => true,
-                _ => false,
+    fn print_diff(&self, orig: &str, edit: &str) {
+        let context = self
+            .context
+            .unwrap_or_else(|| context_lines(terminal::size().map(|(_w, h)| h)) / 2);
+
+        for line in diff_lines(orig, edit, context) {
+            let color = match line.tag {
+                ChangeTag::Delete => Some(Color::Red),
+                ChangeTag::Insert => Some(Color::Green),
+                _ => None,
+            };
+            if let Some(color) = color {
+                fg(color);
             }
-        }
-        let num_prefix_lines = diffs.iter().take_while(|diff| is_same(diff)).count();
-        let num_suffix_lines = diffs.iter().rev().take_while(|diff| is_same(diff)).count();
-
-        // If the prefix is the length of the diff then the file matched <regex>
-        // but applying <subst> didn't result in any changes, there are no diffs
-        // to print so we return an empty Vec.
-        if diffs.len() == num_prefix_lines {
-            return vec![];
-        }
-
-        let size_of_diff = diffs.len() - num_prefix_lines - num_suffix_lines;
-        let (size_of_up_context, size_of_down_context) = match self.context {
-            Some(n) => (n, n),
-            None => {
-                let lines_to_print = context_lines(terminal::size().map(|(_w, h)| h));
-                let size_of_context = lines_to_print.saturating_sub(size_of_diff);
-                (
-                    size_of_context / 2,
-                    size_of_context / 2 + size_of_context % 2,
-                )
+            print!("{} ", line.tag);
+            for (emphasized, value) in &line.segments {
+                if *emphasized {
+                    if let Some(color) = color {
+                        print_colored_bold(value, color);
+                    }
+                } else {
+                    print!("{}", value);
+                }
             }
-        };
-
-        let start_offset = num_prefix_lines.saturating_sub(size_of_up_context);
-        let end_offset = min(
-            diffs.len(),
-            num_prefix_lines
-                .saturating_add(size_of_diff)
-                .saturating_add(size_of_down_context),
-        );
-
-        diffs.truncate(end_offset);
-        diffs.splice(..start_offset, iter::empty());
-
-        assert!(
-            diffs.len()
-                <= size_of_diff
-                    .saturating_add(size_of_up_context)
-                    .saturating_add(size_of_down_context),
-            "changeset too long: {} > {} + {} + {}",
-            diffs.len(),
-            size_of_diff,
-            size_of_up_context,
-            size_of_down_context
-        );
-
-        diffs
-    }
-
-    fn print_diff<'a>(&mut self, diffs: &[DiffResult<&'a str>]) {
-        for diff in diffs {
-            match diff {
-                DiffResult::Left(l) => {
-                    terminal::fg(Color::Red);
-                    println!("- {}", l);
-                    terminal::reset();
-                }
-                DiffResult::Both(l, _) => println!("  {}", l),
-                DiffResult::Right(r) => {
-                    terminal::fg(Color::Green);
-                    println!("+ {}", r);
-                    terminal::reset();
-                }
+            reset();
+            if line.missing_newline {
+                println!();
             }
         }
     }
@@ -1505,67 +1496,6 @@ mod tests {
     }
 
     #[test]
-    fn test_diff_explicit_context() {
-        let mut fm = Fastmod::new(false, false, false, false, None);
-        fm.context = Some(1);
-        let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
-        assert_eq!(
-            diffs,
-            vec![
-                DiffResult::Both("b", "b"),
-                DiffResult::Left("foo"),
-                DiffResult::Right("bar"),
-                DiffResult::Both("c", "c"),
-            ],
-            "explicit context shows exactly one line above and below"
-        );
-        fm.context = Some(0);
-        let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
-        assert_eq!(
-            diffs,
-            vec![DiffResult::Left("foo"), DiffResult::Right("bar")],
-            "zero context shows only changed lines"
-        );
-        fm.context = Some(usize::MAX);
-        let diffs = fm.diffs_to_print("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
-        assert_eq!(
-            diffs,
-            vec![
-                DiffResult::Both("a", "a"),
-                DiffResult::Both("b", "b"),
-                DiffResult::Left("foo"),
-                DiffResult::Right("bar"),
-                DiffResult::Both("c", "c"),
-                DiffResult::Both("d", "d"),
-            ],
-            "huge context shows the whole diff without overflowing"
-        );
-    }
-
-    #[test]
-    fn test_diff_with_unchanged_line_in_middle() {
-        let fm = Fastmod::new(false, false, false, false, None);
-        let diffs = fm.diffs_to_print("foo\nbar\nbaz", "bat\nbar\nqux");
-        assert_eq!(
-            diffs,
-            vec![
-                DiffResult::Left("foo"),
-                DiffResult::Right("bat"),
-                DiffResult::Both("bar", "bar"),
-                DiffResult::Left("baz"),
-                DiffResult::Right("qux"),
-            ]
-        )
-    }
-
-    #[test]
-    fn test_diff_no_changes() {
-        let fm = Fastmod::new(false, false, false, false, None);
-        let diffs = fm.diffs_to_print("foo", "foo");
-        assert_eq!(diffs, vec![]);
-    }
-
-    #[test]
     fn test_zero_length_match() {
         let dir = create_test_files(&[("foo.txt", "foo")]);
         let file_path = dir.path().join("foo.txt");
@@ -1614,5 +1544,113 @@ mod tests {
             .unwrap();
         let contents = read_to_string(file_path).unwrap();
         assert_eq!(contents, "bar\n".repeat(200));
+    }
+
+    fn segments(line: &DiffLine) -> Vec<(bool, &str)> {
+        line.segments
+            .iter()
+            .map(|(e, s)| (*e, s.as_str()))
+            .collect()
+    }
+
+    // A single-character change should emphasize only the changed character
+    #[test]
+    fn test_char_level_emphasis_single_change() {
+        let lines = diff_lines("abcde\n", "abXde\n", 10);
+        let deleted = lines.iter().find(|l| l.tag == ChangeTag::Delete).unwrap();
+        let inserted = lines.iter().find(|l| l.tag == ChangeTag::Insert).unwrap();
+
+        assert_eq!(
+            segments(deleted),
+            vec![(false, "ab"), (true, "c"), (false, "de\n")]
+        );
+        assert_eq!(
+            segments(inserted),
+            vec![(false, "ab"), (true, "X"), (false, "de\n")]
+        );
+    }
+
+    // A word-level change should still produce correct char-level boundaries
+    #[test]
+    fn test_char_level_emphasis_partial_word() {
+        let lines = diff_lines("f(x) y\n", "f(z) y\n", 10);
+        let deleted = lines.iter().find(|l| l.tag == ChangeTag::Delete).unwrap();
+        let inserted = lines.iter().find(|l| l.tag == ChangeTag::Insert).unwrap();
+
+        assert_eq!(
+            segments(deleted),
+            vec![(false, "f("), (true, "x"), (false, ") y\n")]
+        );
+        assert_eq!(
+            segments(inserted),
+            vec![(false, "f("), (true, "z"), (false, ") y\n")]
+        );
+    }
+
+    #[test]
+    fn test_identical_input_no_changes() {
+        let lines = diff_lines("foo\nbar\n", "foo\nbar\n", 10);
+        assert!(!lines.iter().any(|l| l.tag != ChangeTag::Equal));
+    }
+
+    // Lines without a trailing newline SHOULD set missing_newline
+    #[test]
+    fn test_missing_newline_detected() {
+        let lines = diff_lines("foo", "bar", 10);
+        let changed: Vec<_> = lines.iter().filter(|l| l.tag != ChangeTag::Equal).collect();
+        assert!(!changed.is_empty());
+        assert!(changed.iter().all(|l| l.missing_newline));
+    }
+
+    // Lines with a trailing newline SHOULD NOT set missing_newline
+    #[test]
+    fn test_newline_terminated_not_missing() {
+        let lines = diff_lines("foo\n", "bar\n", 10);
+        let changed: Vec<_> = lines.iter().filter(|l| l.tag != ChangeTag::Equal).collect();
+        assert!(!changed.is_empty());
+        assert!(changed.iter().all(|l| !l.missing_newline));
+    }
+
+    fn tags_and_text(lines: &[DiffLine]) -> Vec<(ChangeTag, String)> {
+        lines
+            .iter()
+            .map(|l| (l.tag, l.segments.iter().map(|(_, s)| s.as_str()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn test_diff_explicit_context() {
+        let (orig, edit) = ("a\nb\nfoo\nc\nd", "a\nb\nbar\nc\nd");
+        let line = |tag, s: &str| (tag, s.to_owned());
+        assert_eq!(
+            tags_and_text(&diff_lines(orig, edit, 1)),
+            vec![
+                line(ChangeTag::Equal, "b\n"),
+                line(ChangeTag::Delete, "foo\n"),
+                line(ChangeTag::Insert, "bar\n"),
+                line(ChangeTag::Equal, "c\n"),
+            ],
+            "explicit context shows exactly one line above and below"
+        );
+        assert_eq!(
+            tags_and_text(&diff_lines(orig, edit, 0)),
+            vec![
+                line(ChangeTag::Delete, "foo\n"),
+                line(ChangeTag::Insert, "bar\n"),
+            ],
+            "zero context shows only changed lines"
+        );
+        assert_eq!(
+            tags_and_text(&diff_lines(orig, edit, usize::MAX)),
+            vec![
+                line(ChangeTag::Equal, "a\n"),
+                line(ChangeTag::Equal, "b\n"),
+                line(ChangeTag::Delete, "foo\n"),
+                line(ChangeTag::Insert, "bar\n"),
+                line(ChangeTag::Equal, "c\n"),
+                line(ChangeTag::Equal, "d"),
+            ],
+            "huge context shows the whole diff without overflowing"
+        );
     }
 }
