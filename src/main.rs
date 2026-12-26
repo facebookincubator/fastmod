@@ -686,12 +686,31 @@ impl Fastmod {
         // mid-run (`e`/`E`); only then is it re-read, and the pass resumes
         // at a defined position past the already-answered matches.
         let mut pos = 0;
+        // No text from here on was offered or edited before.
+        let mut untouched = 0;
+        // Whether that text starts right after a non-empty match.
+        let mut after_match = false;
+        let mut handled_end = None;
         loop {
-            match self.apply_patches_pass(regex, subst, path, &contents, pos)? {
+            match self.apply_patches_pass(regex, subst, path, &contents, pos, handled_end)? {
                 None => return Ok(()),
-                Some(resume) => {
-                    contents = read_to_string(path)?;
-                    pos = to_char_boundary(&contents, resume.min(contents.len()));
+                Some((resume, rest_start, nonempty)) => {
+                    if rest_start >= untouched {
+                        after_match = nonempty;
+                    }
+                    let edited = read_to_string(path)?;
+                    // `resume` can lie past matches that were never offered,
+                    // so it stops where the text after the edit starts. If the
+                    // end of the file changed too, that start is not known and
+                    // `resume` stays as it is.
+                    untouched = edited
+                        .strip_suffix(&contents[rest_start.max(untouched)..])
+                        .map_or(edited.len(), str::len);
+                    contents = edited;
+                    pos = to_char_boundary(&contents, resume.min(untouched));
+                    // If `resume` moved back to the end of a handled match, an
+                    // empty match there is skipped, as in a pass with no edit.
+                    handled_end = (after_match && untouched < resume).then_some(pos);
                 }
             }
         }
@@ -699,10 +718,15 @@ impl Fastmod {
 
     /// One prompt pass over `contents` starting at `pos`.
     ///
-    /// Returns the resume position when the user edited the file (`E`/`e`):
-    /// the caller re-reads the file and restarts the pass there. Returns
-    /// `None` when every match has been answered. The disk is always current
-    /// on return: every accept saves through `ask_about_patch`.
+    /// `handled_end` is `pos` if a non-empty match handled before the edit ended
+    /// there, else `None`.
+    ///
+    /// When the user edited the file (`E`/`e`), returns the resume position in
+    /// it, the start, in `contents`, of the text after the match, and whether
+    /// the match was non-empty: the caller re-reads the file, caps the position
+    /// and restarts the pass there. Returns `None` when every match has been
+    /// answered. The disk is always current on return: every accept saves
+    /// through `ask_about_patch`.
     fn apply_patches_pass(
         &mut self,
         regex: &Regex,
@@ -710,7 +734,8 @@ impl Fastmod {
         path: &Path,
         contents: &str,
         pos: usize,
-    ) -> Result<Option<usize>> {
+        handled_end: Option<usize>,
+    ) -> Result<Option<(usize, usize, bool)>> {
         let mut last = 0;
         let mut output = String::new();
         let mut line_count = 0usize;
@@ -729,7 +754,7 @@ impl Fastmod {
         // End of the last yielded non-empty match: an empty match starting
         // there is never yielded by the crate iterator (e.g. `a*` on "aab"
         // yields [0,2),[3,3), never [2,2)), so the loop skips it too.
-        let mut prev_nonempty_end: Option<usize> = None;
+        let mut prev_nonempty_end = handled_end;
         while let Some(caps) = regex.captures_at(contents, search_from) {
             let m = caps.get(0).unwrap();
             let (m_start, m_end) = (m.start(), m.end());
@@ -797,11 +822,16 @@ impl Fastmod {
                     // zero-length (the old `+1 if zero-length` advance),
                     // else the same empty match is offered again.
                     let step = usize::from(m_start == m_end);
-                    return Ok(Some(output.len() + expanded.len() + step));
+                    let resume = output.len() + expanded.len() + step;
+                    let rest_start = advance_past(contents, m_start, m_end);
+                    return Ok(Some((resume, rest_start, step == 0)));
                 }
                 PatchVerdict::EditedOnly => {
                     let step = usize::from(m_start == m_end);
-                    return Ok(Some(output.len() + subst.len() + step));
+                    let resume = output.len() + subst.len() + step;
+                    // An empty match always takes the full step.
+                    let rest_start = if step == 1 { contents.len() } else { m_end };
+                    return Ok(Some((resume, rest_start, step == 0)));
                 }
                 PatchVerdict::Declined => {
                     output.push_str(&contents[m_start..m_end]);
