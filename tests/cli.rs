@@ -1008,3 +1008,193 @@ fn test_accept_all_twice_reports_nothing_second_time() {
         "second run reports nothing"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn test_edit_only_long_template_offers_every_match() {
+    // `e` applies nothing, so a template longer than the match must not push
+    // the resume past matches that were never offered.
+    let dir = create_test_files(&[("foo.txt", "foo(foo, foo)\n")]);
+    let (_edir, editor) = write_noop_editor_outside();
+    let assert = fastmod_cmd()
+        .args([
+            "foo",
+            "a_much_longer_name",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .env("EDITOR", &editor)
+        .write_stdin("e\nn\nn\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 3, "every match is offered once");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "foo(foo, foo)\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_that_shortens_text_offers_every_match() {
+    // The user types a name shorter than the template, over the match (`e`)
+    // or over the applied replacement (`E`): the text after it moves left, and
+    // its matches must still be offered.
+    for answer in ["e", "E"] {
+        let dir = create_test_files(&[("foo.txt", "foo(foo, foo)\n")]);
+        let (_edir, editor) = write_editor_outside("#!/bin/sh\nprintf 'x(foo, foo)\\n' > \"$2\"\n");
+        let assert = fastmod_cmd()
+            .args([
+                "foo",
+                "a_much_longer_name",
+                "--dir",
+                dir.path().to_str().unwrap(),
+            ])
+            .env("EDITOR", &editor)
+            .write_stdin(format!("{answer}\ny\nn\n"))
+            .assert()
+            .success();
+        assert_eq!(prompt_count(&assert), 3, "{answer}: every match is offered");
+        assert_eq!(
+            read_to_string(dir.path().join("foo.txt")).unwrap(),
+            "x(a_much_longer_name, foo)\n"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_only_hand_applied_replacement_not_offered() {
+    // The user types the replacement by hand, and it contains the pattern:
+    // the resume must not go back into that text, or `y` would replace it
+    // again.
+    let dir = create_test_files(&[("foo.txt", "foo(foo)\n")]);
+    let (_edir, editor) = write_editor_outside("#!/bin/sh\nprintf 'my_new_foo(foo)\\n' > \"$2\"\n");
+    let assert = fastmod_cmd()
+        .args(["foo", "my_new_foo", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("e\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "typed replacement is not offered");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "my_new_foo(my_new_foo)\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_only_hand_applied_replacement_with_added_final_newline() {
+    // As above, in a file with no final newline, to which the editor (vim,
+    // for example) adds one.
+    let dir = create_test_files(&[("foo.txt", "foo(foo)")]);
+    let (_edir, editor) = write_editor_outside("#!/bin/sh\nprintf 'my_new_foo(foo)\\n' > \"$2\"\n");
+    let assert = fastmod_cmd()
+        .args(["foo", "my_new_foo", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("e\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "typed replacement is not offered");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "my_new_foo(my_new_foo)\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_only_added_final_newline_not_offered() {
+    // The editor adds the missing final newline, and the pattern matches a
+    // newline: the added one is not in the original text, so it gets no prompt.
+    let dir = create_test_files(&[("foo.txt", "a\nb")]);
+    let (_edir, editor) = write_editor_outside("#!/bin/sh\nprintf 'a\\nb\\n' > \"$2\"\n");
+    let assert = fastmod_cmd()
+        .args([
+            "[ \\t]*\\n",
+            " // end\n",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .env("EDITOR", &editor)
+        .write_stdin("e\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 1, "added newline is not offered");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "a\nb\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_only_declined_match_not_offered_again() {
+    // `n`, then `e` with a line added above and one below: the resume must
+    // not go back to the declined match. `foo3` gets no prompt here, because
+    // with the end of the file changed the resume cannot tell where it is.
+    let dir = create_test_files(&[("foo.txt", "foo1 foo2 foo3\n")]);
+    let (_edir, editor) =
+        write_editor_outside("#!/bin/sh\nprintf 'use xyz;\\nfoo1 foo2 foo3\\nz\\n' > \"$2\"\n");
+    let assert = fastmod_cmd()
+        .args([
+            "foo",
+            "a_much_longer_name",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .env("EDITOR", &editor)
+        .write_stdin("n\ne\ny\ny\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "declined match is not offered");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "use xyz;\nfoo1 foo2 foo3\nz\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_that_empties_replaced_empty_match_offers_next_line() {
+    // `E` on an empty match, and the user deletes the applied text: the next
+    // line start is offered, the handled one is not.
+    let dir = create_test_files(&[("foo.txt", "ab\ncd\n")]);
+    let (_edir, editor) = write_editor_outside("#!/bin/sh\nprintf 'ab\\ncd\\n' > \"$2\"\n");
+    let assert = fastmod_cmd()
+        .args(["(?m)^", "// ", "--dir", dir.path().to_str().unwrap()])
+        .env("EDITOR", &editor)
+        .write_stdin("\nE\ny\nn\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 2, "every line start is offered once");
+    assert_eq!(
+        read_to_string(dir.path().join("foo.txt")).unwrap(),
+        "ab\n// cd\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_edit_only_twice_hand_applied_replacement_not_offered() {
+    // `n`, then `e` with a line added above and the replacement typed by hand:
+    // the resume goes back to the declined match. A second `e` there must not
+    // offer the typed text.
+    let dir = create_test_files(&[("foo.txt", "foo1 foo2\n")]);
+    let edited = "a new line above the match\nfoo1 foo_with_a_long_name2\n";
+    let (_edir, editor) = write_editor_outside(&format!("#!/bin/sh\nprintf '{edited}' > \"$2\"\n"));
+    let assert = fastmod_cmd()
+        .args([
+            "foo",
+            "foo_with_a_long_name",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .env("EDITOR", &editor)
+        .write_stdin("n\ne\ne\ny\n")
+        .assert()
+        .success();
+    assert_eq!(prompt_count(&assert), 3, "typed replacement is not offered");
+    assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), edited);
+}
