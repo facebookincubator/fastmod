@@ -1198,3 +1198,28 @@ fn test_edit_only_twice_hand_applied_replacement_not_offered() {
     assert_eq!(prompt_count(&assert), 3, "typed replacement is not offered");
     assert_eq!(read_to_string(dir.path().join("foo.txt")).unwrap(), edited);
 }
+
+#[test]
+#[cfg(unix)]
+fn test_edit_does_not_offer_empty_match_after_handled_match() {
+    // `a*` also matches the empty text right after `aa`. A pass with no edit
+    // never offers that, so an edit of the `aa` match must not offer it either.
+    for (answer, script, expected) in [
+        ("e", "#!/bin/sh\n", "aab"),
+        ("E", "#!/bin/sh\nprintf 'b' > \"$2\"\n", "b"),
+    ] {
+        let dir = create_test_files(&[("foo.txt", "aab")]);
+        let (_edir, editor) = write_editor_outside(script);
+        let assert = fastmod_cmd()
+            .args(["a*", "XXXX", "--dir", dir.path().to_str().unwrap()])
+            .env("EDITOR", &editor)
+            .write_stdin(format!("\n{answer}\ny\n"))
+            .assert()
+            .success();
+        assert_eq!(prompt_count(&assert), 1, "{answer}: one prompt, then done");
+        assert_eq!(
+            read_to_string(dir.path().join("foo.txt")).unwrap(),
+            expected
+        );
+    }
+}
